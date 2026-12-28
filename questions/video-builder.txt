@@ -1,0 +1,56 @@
+folder: video-builder
+name: Video builder
+
+@ what-changed | Caching | 3 | video-builder/build.py::Builder.key
+? You change one word in one clip of your video. How does your builder know which pieces it has to render again?
+** Every piece has a key, a hash of everything that goes into it. = key|hash|fingerprint / everything|all|goes into|input|inputs|text|settings
+ > Does it keep a list of what you changed?
+** If a piece with that key already exists, it's taken; a changed word gives a new key, so only that piece is made. = exists|there|cache|shelf|stored|already / new key|other key|different|only that|missing|changed
+ > The word changed. What happens to the key, and what then?
+* So nothing has to track changes, and undoing a change finds the old piece again. = undo|back|old piece|track|list|forget|nothing keeps
+ > You change your mind and put the old word back. What does it render?
+x It compares the dates of the files. = compares the dates|modification date|file dates|timestamps of the files
+ > A date says that something was saved, not that it's different.
+! Each piece gets a key, which is a hash of everything it's made from: which frames of the source, the text, the sticker's pixels, the size, even the FFmpeg version. If there's a finished piece with that key, I use it. A changed word gives that one clip a new key, so only that is rendered. I don't track changes at all, so I can't forget one. And if I undo it, the old key is back and the old piece is still there.
++ Which other tools work like that?
+* Build systems like Bazel or Nix, and Docker's layers. = bazel|nix|docker|build system|git|ccache|layers
+
+@ missing-input | Caching | 3 | video-builder/build.py::Builder.recipe
+? What's the most dangerous mistake you can make with such a cache?
+** Forgetting something in the key: then it changes and you get the old piece. = forget|forgetting|missing|leave out|left out|not in the key / old|stale|wrong|outdated
+ > What if the picture of a sticker changes, but only its name is in the key?
+** That's why the content of the files is in the key, and the version of FFmpeg and of my own rules. = content|contents|pixels|not the name|bytes / version|ffmpeg|rules|own code|program
+ > You update FFmpeg. Should the old pieces still count?
+* The opposite mistake, too much in the key, only costs time. = too much|opposite|other way|only costs|slower|time|unnecessary|harmless
+ > And if you put too much in?
+! Leaving something out. Then it changes, the key stays the same, and I get a stale piece without any error. So the key has the content of every file, not its name, plus the FFmpeg version and a number for my own rules that I raise when I draw something differently. The other mistake, too much in the key, only costs time: it renders something it didn't have to.
+
+@ fade-piece | Design | 2 | video-builder/build.py::Builder.join
+? Clip 1 fades into clip 2. Both clips are in the fade. How do you keep a change in clip 1 from rendering clip 2 again?
+** The fade is a piece of its own, made from the end of clip 1 and the start of clip 2. = own piece|piece of its own|separate|own|third / end|start|both|overlap
+ > Which piece do the shared frames belong to?
+** So clip 2's own piece is only the rest, and doesn't depend on clip 1. = rest|remaining|without|only / doesn't depend|independent|not depend|stays|untouched|not affected|same
+ > What is left in the piece of clip 2?
+* Changing clip 1 makes two new pieces: the clip and the fade. = two|2|clip and the fade|clip and fade|both
+ > How many pieces are rendered after a change in clip 1?
+! The fade is its own piece. It contains exactly the frames where both clips are visible. Clip 2's piece starts after the fade, so it's only the rest, without anything of clip 1. If I change clip 1, its own piece and the fade are rendered again, and clip 2 stays.
+
+@ no-seams | Video | 2 | video-builder/tests/test_builder.py::TheVideo.test_pieces_are_the_same_as_one_go
+? How do you prove that your joined pieces look the same as a video rendered in one go?
+** I render the same cut both ways without loss and compare every frame. = both|both ways|one go|two ways|lossless|without loss / compare|compared|every frame|each frame|frame by frame|checksum
+ > "It looks the same to me" is not a proof. What is?
+** For that all pieces need exactly the same settings, or the joining breaks. = same settings|same|identical|settings|format|frame rate|time base
+ > What do all pieces need to have in common?
+* It found something: a file that didn't say what its colours mean got slightly different colours. = colour|colours|color|colors|found
+ > Did that test ever find something?
+! I render the cut once in pieces and once as a single FFmpeg command, both lossless and with the same settings, and compare the checksum of every frame. They have to be equal. With the Windows version of FFmpeg they weren't: when a recording doesn't say what its colours mean, FFmpeg guesses, and it guessed differently in different pieces. Now I always say it myself.
++ Why is sound mixed in one go, and not in pieces?
+* Mixing sound takes a second or two, and music and loudness run across all clips. = second|seconds|fast|cheap|quick|across|whole|music
+
+@ half-written | Reliability | 1 | video-builder/build.py::Shelf
+? The laptop crashes while a piece is being written. Why don't you find half a piece in the cache later?
+** It's written under another name first, and only renamed when it's complete. = other name|another name|temporary|temp|tmp|work / rename|renamed|moved|replace|complete|finished
+ > Where does FFmpeg write to?
+* Before that it counts the frames, and a wrong number is an error. = count|counts|frames|number|check|checks|verify
+ > How do you know a piece is complete?
+! FFmpeg writes into a work folder. When it's done I count the frames, and only if the number is right, the file is renamed to its key. A rename happens completely or not at all. So whatever has a key as its name is whole.

@@ -1,0 +1,7 @@
+{
+  "a_day": 10,
+  "main": "servellm",
+  "ask_after": "11:00",
+  "blind_every": 3,
+  "model": ""
+}

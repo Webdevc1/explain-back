@@ -1,0 +1,90 @@
+folder: undo-button
+name: Undo button
+
+@ wal | Crash safety | 3 | undo-button/undo.py::perform
+? The power goes out while your undo button is putting 40 files back. What do you find at the next start, and why?
+** The undo is finished, not half done. = finish|finished|finishes|completed|complete|continue|continues|rest|all or nothing|not half
+ > Would half of the files be old and half new?
+** The plan was written down for good before the first file was touched. = plan|list|journal|log|written|write|book|database / before|first|ahead|in advance
+ > How does it know what was left to do?
+** Doing a part twice does no harm: a file that's already right is skipped. = twice|again|already|skip|skipped|skips|idempotent|harmless|no harm
+ > How does it know which files were already done?
+* Each file is swapped in one step, so none is half written. = swap|swapped|replace|replaced|rename|renamed|one step|atomic
+ > What about the file it was writing at that very moment?
+! First the plan goes into the database: every file, what it is now and what it should become. Only then are files touched, each one written next to its place and swapped in a single step. After a crash the plan is still marked as open. The next start goes through it again, skips what's already right and finishes the rest. I killed it 200 times, 130 of them in the middle, and it was always all or nothing.
++ Before it writes a file, the restart checks that the file is still what the plan expected. What is that for?
+* You may have changed the file yourself after the crash, and that work must not be overwritten. = changed|change|edited|edit|saved|worked / overwrite|overwritten|lost|lose|mine|myself|yourself|you|own|after
+
+@ three-way | Undo | 3 | undo-button/undo.py::_one
+? Claude changed a file at two, you changed the same file at three. Now you undo Claude's change. How do you keep yours?
+** A three-way merge, with the file right after Claude's change as the common start. = three way|3 way|merge|common|base|both start|starting point|start from / after|claude|change|version|file
+ > What do you compare with what?
+** One side is the file today, the other is the file before Claude's change. = today|now|current / before|old|original|previous
+ > What are the two sides?
+** What only one side changed is taken. If both changed the same lines, it's a conflict and it doesn't guess. = only one|one side|either|same lines|both / conflict|taken|take|guess|clash|leave|left alone
+ > And when both changed the same line?
+x It simply restores the old version of the file. = restores the old version|puts the old file back|just copy the old|replaces the file with the old
+ > Then your change at three would be gone. That's exactly what it must not do.
+! I treat it as a merge. The common starting point is the file right after Claude's change. From there, one side is the file as it is today, with my work in it. The other side is the file before Claude's change. If only one side changed a line, that change is taken, so Claude's part goes and mine stays. If both changed the same lines, I leave the file alone and say so.
++ How do you know your merge is right?
+* It was compared with git on 1,500 random merges: same result, same conflicts. = git|compared|1500|random|same result|tested
+
+@ content-store | Storing versions | 2 | undo-button/store.py::Store.put
+? You keep every version of every file. Why doesn't that fill the disk?
+** A version is stored under the fingerprint of its content, so the same content is stored only once. = hash|fingerprint|sha|content|contents / once|same|duplicate|duplicates|identical|twice|one time|already|nothing to store
+ > What if ten files have the same content?
+* It's compressed, and old versions go after 60 days. = compress|compressed|zip|zlib|smaller|60|sixty|old|deleted|expire
+ > And over the months?
+* Downloaded and generated things aren't kept: node_modules, models, videos. = node modules|models|videos|big|large|generated|downloaded|skip|skipped|ignore|ignored
+ > Do you keep everything?
+* The fingerprint also shows when a stored version got damaged. = damaged|corrupt|corrupted|broken|check|verify|detect|notice
+ > What else is the fingerprint good for?
+! Every version is named after the SHA-256 of its content. If the content exists already, there's nothing to store, no matter how many files have it. That's how git does it too. It's compressed, node_modules and big files are left out, and after 60 days old versions are cleaned up. As a bonus, if a stored version gets damaged, its fingerprint doesn't fit any more, and I notice before touching any file.
+
+@ outside | Safety | 2 | undo-button/watch.py::home
+? Why isn't the history inside The 5 Seas, next to the undo button itself?
+** Whatever wrecks the folder would wreck the history with it. = wreck|wrecks|delete|deletes|deleted|destroy|break|rm|lost|gone / history|backup|versions|too|with it|same|undo
+ > Think of the worst thing an AI can do in that folder.
+* It would also watch itself: every change in the history would be a new change. = itself|loop|endless|own changes|own writing|its own|forever|recursion
+ > What would the watcher see all day?
+! The undo button exists for the day something deletes or breaks files in The 5 Seas. If the history were in there, one wrong command would take both. So it lives in a different folder of my account. It also means the watcher doesn't see its own writing.
+
+@ compare-not-count | Watching | 2 | undo-button/book.py::Book.note
+? Windows tells your watcher which files changed. Why does it still compare each file with what it has on record, instead of just trusting the message?
+** Messages can be lost when too much happens at once, or while the watcher is off. = lost|lose|miss|missed|overflow|too many|too much|off|not running|full
+ > Does Windows guarantee that every message arrives?
+** Comparing gives the same answer however often and whenever you look, so nothing is recorded twice. = twice|again|double|same answer|same result|idempotent|however often|no matter|two programs|both
+ > The window and the watcher both look at the same file. Why isn't the change recorded twice?
+* So a full look at everything can repair whatever was missed. = full|everything|scan|rescan|look at everything|hour|hourly|start|repair|catch up
+ > And what do you do when messages were lost?
+! The messages are only a hint about where to look. If 6,000 files change at once, Windows' list runs over and messages are gone, and while the watcher is off there are none at all. So a change is only ever recorded by comparing the file with the last known version. Looking twice records nothing twice, and one look at everything repairs any gap. It's the same idea as in the Keeper.
+
+@ who-was-it | Watching | 2 | undo-button/who.py::Chats.find
+? How do you find out which of your requests a changed file belongs to?
+** Claude's Code tab saves its chats on the laptop, with the time of every edit and command. = chat|chats|transcript|transcripts|session|log|logs|saved|file / time|times|timestamp|when|start|end
+ > Where does the information come from?
+** The moment the file changed has to fall into the time of an edit of exactly that file, or of a command. = between|during|falls|fits|inside|within|same time|moment|while / command|edit|tool|call|file|start|end
+ > How do you match a file with a command?
+* For a command, the project or the file also has to fit, because you could be saving a file at the same moment. = project|folder|same moment|at the same time|myself|coincidence|mentions|directory
+ > You save another file yourself while a command runs. What happens?
+! Claude writes every chat into a file on my laptop: my request, each edit with its file name, each command, all with start and end times. When a file changes, I look for an edit of exactly that file at that moment, or for a command that was running. For commands the project has to fit too, because I might be saving something else in the same second. What fits nothing is called "you or an app".
+
+@ line-ends | Undo | 1 | undo-button/merge.py::alike
+? An AI tool saved a file, and suddenly all 393 lines counted as changed, though it only added two. What happened, and what did you do about it?
+** The line endings had flipped between Windows and Linux style. = line ending|line endings|line ends|line end|crlf|newline|newlines|carriage return|windows style
+ > What changed in every line without being visible?
+** When versions differ in that, they're compared as if they all ended the same way. = same way|normalize|normalized|ignore|ignored|convert|converted|as if|treat|strip
+ > How do you compare them then?
+* Otherwise every newer change would clash with it and nothing could be undone. = clash|conflict|conflicts|every line|undo|nothing|block|blocked
+ > Why does that matter for undo?
+! Windows ends a line with two characters, Linux with one. Some tools rewrite the whole file in the other style, and then every line is different for a computer. An undo would clash with everything. So if the versions differ in their line ends, I compare them as if they ended the same way, and the file keeps the line ends it has today.
+
+@ undo-git | The big picture | 2 | undo-button/watch.py::Watcher
+? Git exists, and Claude has its own rewind. What does your undo button do that they don't?
+** Git only knows what was committed. = git / commit|commits|committed|only|between|not committed|uncommitted
+ > What happens to work between two commits?
+** Claude's rewind doesn't restore files that only a command changed. = rewind|claude|checkpoint|checkpoints / command|commands|bash|shell|terminal|script|deleted|rm
+ > When does Claude's own rewind not help?
+* It doesn't matter who made the change: a cloud chat, a program or you. = whoever|who|anyone|anybody|any program|cloud|myself|everything|regardless|doesnt matter|no matter
+ > What about changes from a cloud chat?
+! Git knows commits, and between two commits I change files dozens of times. Claude's rewind covers its own edits, but not a file that only a command changed or deleted. My tool watches the folder itself, so it doesn't matter who did it. Git stays for real history. This is for the hour in between.

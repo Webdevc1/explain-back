@@ -1,0 +1,64 @@
+folder: quests
+name: Quests that sync
+
+@ two-offline | Sync | 3 | quests/page/crdt.js::join
+? Your phone and your laptop are both offline. On both you drink water and tap "+1 glass". Later they connect. How do you get 2 and not 1?
+** Each device keeps its own count, and the total is the sum. = own|each device|per device|separate|its own / sum|add|adds|added|total|together
+ > What exactly does the phone store when you tap?
+** When merging, it takes the higher count of each device, not of the total. = higher|highest|max|maximum|bigger / each|device|own|per
+ > The laptop hears the same update three times. Does the number go up three times?
+* So it doesn't matter in which order or how often updates arrive. = order|how often|twice|several times|again|duplicate|repeated|idempotent
+ > What if an update comes twice, or late?
+x The newest total wins. = newest total|latest total|last total wins|last write wins for the count|newest number wins
+ > Then one of the two glasses would be gone.
+! Every device has its own counter: the phone says "phone: 1", the laptop says "laptop: 1", and the total is the sum. Merging takes the maximum for each device. So nothing gets lost, and it's no problem if an update arrives twice or in another order. That's a counter CRDT.
++ How do you take a glass back, if the counts can only grow?
+* A second counter for minus, and the total is plus minus minus. = second counter|minus|two counters|negative|subtract|down
+
+@ clocks | Sync | 3 | quests/crdt.py::Clock
+? You rename a quest on the phone and on the laptop. "The latest change wins." But the phone's clock is five minutes behind. What goes wrong, and what do you do?
+** With the plain clock, a newer change could lose against an older one. = lose|loses|lost|wrong one|older wins|newer / clock|time|behind|wrong
+ > You rename on the laptop, then see it on the phone and correct it there. Which one wins?
+** The device remembers the newest time it has seen, and its next stamp is always after that. = seen|heard|remembers|received|newest / after|higher|later|bigger|next|ahead
+ > How can a phone that's behind still make a later stamp?
+* When two stamps are the same, the name of the device decides, so all devices pick the same winner. = same|equal|tie / device|name|id|decides|break
+ > And if both stamps are equal?
+! If I only used the wall clock, my correction on the phone could be "older" than what it corrects, and it would be lost. So I use a hybrid logical clock: real time plus a counter. When a device has seen a stamp from the future, its own clock jumps to that, and the next stamp is one higher. What comes after always wins. If two are exactly equal, the device's name decides, the same way everywhere.
+
+@ only-changes | Sync | 2 | quests/hub.py::Hub.sync
+? Your phone was offline for two days. Does it send everything when it's back, or only the changes? How does it know?
+** Only the changes: each side remembers up to where the other one has got everything. = only|changes|changed|what's new|difference|delta|since / remember|mark|number|up to|position|last time|cursor
+ > What does it have to remember for that?
+** It only forgets a change after the hub has confirmed it. = confirm|confirmed|confirms|acknowledged|answer|reply|ok / after|only|until|keep|keeps|not before
+ > The connection breaks while it's sending. What then?
+* Sending something twice is harmless, because merging the same thing again changes nothing. = twice|again|double|repeat / harmless|nothing|same|no harm|no problem|fine
+ > And if the hub gets the same change two times?
+! Only the changes. The hub gives every change a running number, and the phone remembers the last number it has seen. In the other direction, the phone keeps a list of what it hasn't sent, and only clears it when the hub has confirmed. If the connection breaks before the confirmation, it sends the same thing again, and that's fine because merging twice does nothing.
+
+@ offline-page | Web | 2 | quests/page/sw.js::fetch
+? Your phone has no internet and you open the quests page. Why does it open at all?
+** A service worker saved the page's files on the phone and answers from there. = service worker|cache|cached|saved|stored / files|page|phone|answers|serves
+ > Where do the files come from without a network?
+** The quests themselves are stored on the phone too, so ticking works without the hub. = quests|data|state|local|localstorage|indexeddb|phone / stored|saved|kept|works|offline|later
+ > The page is open. Where are your quests?
+* A new version gets a new cache name, and the old one is deleted. = new version|version|name|old|update|deleted|replace
+ > What about an update of the page?
+! The first time, a service worker puts all files of the page into a cache on the phone. After that it answers every request from the cache first, so it opens without a network. The quests are stored locally as well. I tick things off, they wait in a list, and go to the hub when it's reachable again. Each version of the page has its own cache name, so an update replaces everything at once.
+
+@ who-may-in | Safety | 2 | quests/hub.py::Hub.pair
+? Your hub can be reached from your phone over the network. What stops somebody else from reading or changing your quests?
+** It only listens on the laptop itself; the phone comes in through a private network. = localhost|127.0.0.1|laptop itself|only listens|private network|tailscale|vpn|tunnel
+ > Can a stranger in the same wifi reach it?
+** Every device has its own key, which it gets once with a short-lived code. = key|token|secret / code|qr|once|own|each|every device
+ > Your sister has the page's address. Is she in?
+* The hub stores only a fingerprint of the key, and a lost phone can be thrown out on its own. = hash|fingerprint|not the key itself|remove|forget|revoke|throw out|thrown out
+ > You lose your phone. What do you do?
+! Three things. The hub listens only on the laptop itself, and the phone reaches it through Tailscale, which is a private network of my own devices. Each device has its own random key, which it gets with a QR code that works once and for a few minutes. And the hub only keeps a hash of the key, so I can throw out one lost phone without changing anything for the others.
+
+@ same-in-two | Testing | 1 | quests/tests/sync.test.mjs::
+? The merging exists twice, in JavaScript for the phone and in Python for the hub. How do you know that both do the same?
+** A test feeds both with the same thousands of random changes and compares the results. = random|same changes|same input|thousands|generated|seeds / compare|compares|same result|identical|equal
+ > How would you notice a tiny difference?
+* It also mixes the order and repeats some, and the result still has to be the same. = order|shuffle|mixed|repeat|twice|duplicates
+ > Do the updates always come in the same order?
+! I generate thousands of random edits from a seed, send them through both versions in different orders and with repeats, and then I compare: at the end every device has to show exactly the same state. If one version rounds or sorts a little differently, this finds it.

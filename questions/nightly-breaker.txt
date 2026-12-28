@@ -1,0 +1,88 @@
+folder: nightly-breaker
+name: Nightly breaker
+
+@ same-seed | Testing | 3 | nightly-breaker/sim.py::Loop
+? A test of a distributed system fails once in 5,000 runs, and when you run it again it passes. How does your breaker solve that?
+** Everything that depends on chance comes from one number, the seed: the same seed gives the same run. = seed|one number|same number / same|again|repeat|repeatable|identical|exactly
+ > What do you need to see the same failure again?
+** For that, time, network, disk and chance are all pretend; the code itself is the real one. = time|clock|network|disk|random / pretend|fake|simulated|simulation|replaced|my own|controlled
+ > What makes a normal run different every time?
+* One process with one thread, so nothing can overtake something else by accident. = one thread|single thread|one process|threads|no threads|scheduler|order
+ > What about threads?
+x I run it again and again until it fails. = again and again until|repeat it until it fails|run it many times until
+ > Then you still can't look at the failure twice.
+! It's deterministic simulation. My real Raft code runs in one process, but the clock, the network, the disk and the random numbers are replaced by my own, and all of them follow from one seed. So the failing run is just a number, like 247. I type that number and see exactly the same run, message by message.
++ Who else tests like that?
+* FoundationDB made it known, and TigerBeetle does it too. = foundationdb|foundation|tigerbeetle|antithesis
+
+@ pretend-clock | Testing | 2 | nightly-breaker/sim.py::Loop._run_once
+? Raft waits 150 to 300 milliseconds before an election. How can you test ten seconds of a cluster in a few hundredths of a second?
+** The clock is only a number, and when nobody has anything to do it jumps to the next alarm. = number|variable|pretend|virtual|fake / jump|jumps|skip|skips|next|forward
+ > What does the program do while it waits?
+** So waiting costs nothing, only real work costs time. = waiting|wait|sleep / nothing|free|no time|costs|skipped|work
+ > Where does the time go in a normal test?
+* And a slow computer doesn't change the result. = slow|slower|load|busy|computer / same|result|change|timing|flaky
+ > What happens to your other tests when the laptop is busy?
+! In the pretend world the time is just a number in my event loop. When every node is waiting, I set it to the moment of the next alarm, so waiting costs nothing. So ten seconds of Raft are only the few thousand steps in which something really happens. And because no real clock is involved, a busy or slow laptop can't change the result.
+
+@ power-cut | Storage | 3 | nightly-breaker/sim.py::Disk
+? The power goes off. What may be gone from a file, although your program wrote it and got no error?
+** Everything that wasn't fsynced: it was only in the system's memory. = fsync|fsynced|flush|flushed / memory|cache|system|ram|not on the disk|os
+ > Where is the data after write() returns?
+** Also half of it: a line can be there up to the middle. = half|part|partly|torn|middle|cut off|incomplete
+ > All or nothing?
+* And a rename can be undone, as long as the folder wasn't fsynced. = rename|renamed|renaming|folder|directory
+ > You replaced a file by renaming a new one over it. Is that safe?
+x When write returns without an error, it's on the disk. = write returns|no error means|without an error it is|write means
+ > It's only in the system's memory then.
+! After a write, the data is only in the memory of the operating system. Only fsync puts it on the disk. So in a power cut I can lose everything after the last fsync, or keep some of it, up to the middle of a line. And a rename isn't safe either until the folder is on the disk. My pretend disk does exactly these things, and nothing worse.
++ What's different when only the program crashes, not the computer?
+* Then what was written stays, because the system still has it in memory. = stays|still|system|kept|survives|memory
+
+@ torn-line | Story | 3 | nightly-breaker/targets/raftkv_fixes.py::FIXES
+? Tell me about a bug that your breaker found in your own Raft implementation.
+** After a power cut there was half a line at the end of the log, and the next entry was written on the same line. = half a line|half line|torn|incomplete|cut off / same line|behind|appended|glued|after it|next entry
+ > What does the log file look like after a power cut in the middle of a write?
+** After the next restart that line couldn't be read, so everything from there on was thrown away, although it was confirmed. = read|parse|parsed|broken|invalid / thrown away|lost|gone|dropped|ignored|deleted|missing
+ > When does it do damage?
+* So it takes two crashes, and that's why normal tests don't find it. = two|second|twice / tests|crash|crashes|restart|restarts|power cuts
+ > Why didn't your tests find it?
+* The fix: when a log ends in half a line, write it anew before adding to it. = rewrite|write anew|truncate|cut|remove|clean|repair|fix
+ > How did you fix it?
+! My log is a file with one JSON entry per line. A power cut can leave half a line at the end. My code knew that and skipped it when loading, but it left the half line in the file. The next entry was then appended right behind it, on the same line. Everything looked fine until the next restart: that line couldn't be read, so everything from there on was thrown away, and these were confirmed writes. You need two crashes in the right places, so no hand-written test found it. The fix is to clean up the file before appending.
++ How did you know it was the storage and not Raft itself?
+* The breaker makes the failing run small: a handful of writes and two power cuts were left, and the lost letters were in the story. = small|smaller|shrink|shrunk|shortest|minimal|left|story
+
+@ smaller | Testing | 2 | nightly-breaker/plan.py::fewer
+? A failing run has 170 things happening in it. How does your breaker turn that into something a human can read?
+** It leaves things out and runs it again; if it still fails, they stay out. = leave out|leaves out|remove|removes|without|cut / still fails|fails|again|same|run
+ > How do you find out which of the 170 matter?
+** First big halves, then smaller and smaller groups. = half|halves|big|large / smaller|quarter|groups|one by one|then
+ > One by one? That's 170 runs for each round.
+* Only the same kind of failure counts, or it would wander off to another bug. = same kind|same failure|same bug|same promise|other bug|another bug|different bug
+ > What if the smaller run fails in another way?
+! That's called delta debugging. It leaves out half of the events, runs it again, and if the same promise still breaks, they stay out. If not, it tries the other half, then quarters, and so on down to single events. Then the same for the client's requests and the lost messages. In the end 174 things became 14, and you can read them like a story.
+
+@ makes-sense | Correctness | 3 | nightly-breaker/check.py::in_order
+? Three clients read and write at the same time. How does your breaker decide whether the answers were right?
+** It looks for one order of all operations in which every answer makes sense. = order|sequence|row|one after / answer|answers|sense|fits|explains|consistent|possible
+ > What would you compare the answers with?
+** The order has to respect time: what was finished before something else began has to come first. = time|finished|ended|before|began|started|real time
+ > May it put them in any order?
+* A request without an answer may have happened or not, so both have to be allowed. = no answer|without an answer|unknown|timeout|timed out / both|may|maybe|either|happened|or not
+ > A client got a timeout. Did its write happen?
+x It checks that every read returns the last write. = every read returns the last|read returns the last write
+ > When two things happen at the same time, there is no single "last".
+! That's linearizability. I look for one single order of all requests in which every answer fits, like on one computer without any crashes. The order must respect real time: if my write was finished before your read started, it has to come before it. If such an order doesn't exist, the cluster gave a wrong answer. A request that timed out may count or not, because nobody knows whether it happened.
++ How do you keep that from taking forever?
+* It never looks twice at the same set of finished requests with the same value, and each key is checked on its own. = twice|remember|seen|memo|memory|same state / key|each key|separately|own
+
+@ is-it-blind | Testing | 2 | nightly-breaker/targets/raftkv_bugs.py::BUGS
+? Your breaker runs all night and finds nothing. How do you know that it isn't simply blind?
+** I put known bugs back into the code and count how many it finds. = known bugs|bugs back|put bugs|on purpose|mutation|mutants|insert|break it / find|finds|found|count|how many
+ > How do you test a tester?
+** They are mistakes people really make in Raft, like forgetting the vote after a crash. = vote|fsync|leader|commit|snapshot|really make|real mistakes|typical|common
+ > What kind of bugs?
+* I ran my old tests against the same bugs, to compare. = old tests|my tests|normal tests|compare|same bugs|existing
+ > Is it better than the tests you had?
+! A tester has to be tested too. So I break it on purpose: twelve small changes to my Raft code, each a mistake that people really make: a vote that isn't written to the disk, a leader that counts itself twice, a snapshot that eats newer entries. The breaker has to find each one. My normal tests got the same twelve, so I can compare the two. The changes only exist in memory, my real files are never touched.

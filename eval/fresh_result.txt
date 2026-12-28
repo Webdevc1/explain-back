@@ -1,0 +1,40 @@
+  servellm/half-precision   score 6.7, should be 10.0
+    Everything takes half the space, the weights and the cache. In the beginning that brought nothing, 96 tokens against 99, since we were waiting on the 
+      gave 0, should be 1.0: Without CUDA graphs it changed almost nothing, because launches were the limit, not bytes.
+  servellm/near-tie   score 4.0, should be 8.0
+    Two words had practically the same score at that position. With the graph the sum is done in another order and since half precision rounds a lot, the 
+      gave 0, should be 1.0: The two best tokens had almost the same score, a near-tie.
+  servellm/block-size   score 3.3, should be 6.7
+    If you make them huge then you're back to wasting space, because the last one of each request is only used a little bit. If they're tiny you get super
+      gave 0, should be 1.0: Bigger blocks waste more: the last one is mostly empty.
+  servellm/release-line   score 4.0, should be 0.0
+    It's faster to remove things from the end of a Python list than from the start.
+      gave 1, should be 0.0: The end of a text is least likely to be shared; the beginning is most likely.
+  servellm/spec-exact   score 4.0, should be 8.0
+    You take the guess with the chance p divided by q. And if you throw it away you draw a new one from the difference between the two distributions, only
+      gave 0, should be 1.0: If it's rejected, you sample from what's left over: target minus draft, cut off at zero.
+  servellm/bandwidth-ceiling   score 4.0, should be 8.0
+    For one word the card has to load the complete 3.4 gigs of weights. It manages 256 gigs in a second, so you can do that about 75 times and that's it.
+      gave 0, should be 1.0: Every token means reading all the weights once, 3.4 GB in float16.
+  servellm/detokenizer   score 5.0, should be 10.0
+    An emoji can be made out of three tokens. If I send the first one alone you'd see this ugly question mark thing, so I keep it until the rest is there.
+      gave 0, should be 1.0: One character can be split over several tokens, like an emoji or a Hindi letter.
+  servellm/json-fast   score 2.9, should be 8.6
+    All tokens are in a tree letter by letter, so the ones that begin the same are only looked at once, and if a letter doesn't fit everything below it is
+      gave 0, should be 1.0: A whole branch is dropped at its first bad character.
+      gave 0, should be 1.0: Allowed sets are cached per state, and states repeat all the time.
+  servellm/latency-throughput   score 4.0, should be 10.0
+    With 64 people everybody waits 13 milliseconds for the next word and not 3. And altogether you only get a tiny bit more out of it since the card is al
+      gave 0, should be 1.0: Total throughput hardly grows any more, so the GPU is already full.
+      gave 0, should be 1.0: It's a trade-off: you choose by what the users need.
+  servellm/engine-graphs   score 3.3, should be 6.7
+    I go up to the next power of two, so with five I use the one for eight. The three extra rows do run but they write their stuff into a block that belon
+      gave 0, should be 1.0: The batch is padded up to a fixed size: 1, 2, 4, 8, up to 64, with one graph each.
+  keeper/backoff   score 4.0, should be 8.0
+    If he's really broken he'd crash again right away and you'd have an endless circle that only heats up the laptop. And sometimes it's only something sh
+      gave 0, should be 1.0: Waiting longer gives a temporary problem time to go away.
+  project-memory/rank-fusion   score 10.0, should be 8.0
+    One goes from zero to thirty and the other one is always below one, you can't just add those. But being number one is the same thing in both lists, so
+      gave 1, should be 0.0: So being high in both lists wins.
+by words          82% of 78 marks right   kappa 0.64   score off by 2.0 on average (too harsh by 1.5)   0.0 s each
+Ollama is not running, so only the word grader took the exam.

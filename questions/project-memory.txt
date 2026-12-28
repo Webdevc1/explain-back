@@ -1,0 +1,92 @@
+folder: project-memory
+name: Project memory
+
+@ immutable | The index | 2 | project-memory/index.py::write_segment
+? Your search index never changes a file once it's written. How does an update work then, and what's the point?
+** New or changed things go into a new file, and the old pieces are only marked as dead. = new file|new segment|new files|adds|add|append|separate / dead|deleted|mark|marked|marks|tombstone|old
+ > A README changed. What happens on disk?
+** Readers never see something half written, because existing files don't change under them. = reader|readers|reading|search|window|claude / half|change|changes|changing|safe|never|broken|consistent|steady
+ > What does that do for a search that's running right now?
+* Small files get merged into bigger ones, so there aren't too many. = merge|merged|merges|merging|combine|combined|join
+ > Doesn't that leave you with thousands of files?
+! An update writes a new segment with the new pieces and marks the old ones as dead in the manifest. Files that exist are never touched, so somebody searching at that moment keeps a steady view. When there are four files of about the same size, they're merged into one and the dead pieces disappear. It's how Lucene does it.
+
+@ power-out | The index | 3 | project-memory/index.py::_swap
+? The power goes out while the memory is saving. What do you find afterwards, and why?
+** Either the old state or the new one, never half of one. = old|before|previous / new|after|complete|either|never half|not half
+ > What are the two possible outcomes?
+** Because everything is written to new files first, and then one small file, the manifest, is swapped in one step. = manifest|one file|small file|list|index file / swap|swapped|replace|replaced|rename|renamed|one step|atomic|at once|last
+ > What's the very last thing that happens in a save?
+* You tested it by killing it 100 times in the middle of writing. = 100|hundred|kill|killed|tested|test
+ > How do you know?
+! New data goes into new files that nobody uses yet. The manifest is a small file that lists which files count. Only when everything is safely on disk, a new manifest replaces the old one in a single rename. Before that moment you have the old memory, after it the new one. Leftover files are cleaned up later. I killed it 100 times at random moments, and it was never broken.
+
+@ bm25 | Ranking | 3 | project-memory/search.py::Memory.by_words
+? Your word search uses BM25. What makes one result rank higher than another?
+** Rare words count more than common ones. = rare|rarer|uncommon|idf|less common|unusual / more|higher|count|counts|weight|important|word|words
+ > You search for "wakeword the". Which word matters more?
+** Repeating a word helps less and less. = repeat|repeats|repeated|again|times|often|frequency|occurrences / less|saturate|saturates|limit|diminishing|flatten|flattens|not linear|levels
+ > Is a page with the word 50 times ten times better than one with 5?
+** Long texts are held back, because they contain more words anyway. = long|longer|length|big|bigger / penalty|penalize|penalized|less|divide|normalize|normalized|lower|unfair|advantage|held back|anyway
+ > Why would a very long file have an unfair advantage?
+* A word in the title counts extra. = title|heading|name|header
+ > Does it matter where the word is?
+! Three things. Rare words count more: "wakeword" says a lot, "the" says nothing. Repeats help, but less each time, so 50 mentions aren't ten times better than 5. And the length is factored in, because a long file contains more of everything. The F in BM25F means fields: a hit in the title counts extra.
+
+@ rank-fusion | Ranking | 2 | project-memory/search.py::Memory.search
+? You have two result lists, one by words and one by meaning. Why do you join them by place and not by adding the scores?
+** The two scores are on different scales and can't be compared. = scale|scales|different|range|units|compare|compared|comparable|apples|not the same
+ > What does a BM25 score of 12 mean next to a similarity of 0.6?
+** Places are comparable: first is first in both lists. = place|places|rank|ranks|position|positions|first|order / same|both|compare|comparable|either|list|lists|one over|reciprocal
+ > What is comparable in both lists?
+* So being high in both lists wins. = both|high in both|top of both|two lists
+ > Which result ends up on top?
+! A BM25 score can be 3 or 30, depending on the words. Meaning similarity goes from minus one to one. Adding them means the bigger scale wins, and tuning a weight breaks with every new question. The place in the list means the same in both. So each result gets one over its place plus a constant from each list, and whatever is high in both ends up on top.
+
+@ hidden-half | Measuring | 3 | project-memory/eval/run.py::mark
+? You wrote 60 test questions for your search, but hid 30 of them until the end. Why?
+** If you tune on a question, you can't use it to prove that it works. = tune|tuned|tuning|adjust|train|optimise|optimize|improve|fit / test|prove|measure|check|same|honest|fair|real|overfit|overfitting
+ > What's wrong with testing on the questions you improved it with?
+** You'd fit it to exactly those questions, and it wouldn't hold for new ones. = overfit|overfitting|memorize|only those|exactly those|new questions|new ones|generalize|unseen|others
+ > What do you actually want to know?
+* The hidden half scored 27 of 30 in the top three, against 22 for plain word matching. = 27|twenty seven|22|twenty two
+ > And what came out?
+! Every time I change something because a question fails, I make it better at that question, not necessarily in general. That's overfitting. So I tuned on 30 and looked at the other 30 only once, at the end. That number is honest: 27 of 30 in the top three, against 22 for plain word matching.
+
+@ meaning-weak | Measuring | 2 | project-memory/meaning.py::Meaning
+? Searching by meaning alone did much worse than by words alone. Why did you keep it?
+** It finds things when none of the words match. = no word|none|different words|other words|dont match|doesnt match|synonym|synonyms|not the same word|misheard
+ > When does word search find nothing at all?
+** Joined with the words it did slightly better than words alone, 27 against 26. = together|joined|combined|both|join|combine / better|little|slightly|one|27|26|helps|small
+ > What do the numbers say about both together?
+* To be honest, one question of 30 could be luck. = luck|chance|small sample|only 30|noise|not significant|honest|coincidence|random
+ > Is one question more really proof?
+! They fail on different questions. Words are precise but blind when you use another word than the text does. Meaning is vague, but it finds "lag" when you say "delay". Together it was 27 of 30 against 26, and honestly, one question can be luck. It costs about 7 milliseconds, so I kept it for the cases where no word matches.
+
+@ secrets-early | Safety | 2 | project-memory/private.py::clean
+? Your memory cuts out keys and passwords before it stores anything. Why not just hide them when showing results?
+** Claude reads the results too, and that means they leave the laptop. = claude|cloud|leave|leaves|sent|send|internet|outside
+ > Who else reads those results?
+** What's never stored can't leak, whichever way it's read. = never stored|not stored|not there|isnt there|stored|on disk|file|saved / leak|leaks|leaked|read|copy|forget|bug|any way|everywhere|cannot
+ > What if you forget to hide them in one of the ways out?
+* It only catches known shapes, so it's no guarantee for every password. = known|shape|shapes|pattern|patterns|not every|not all|guarantee|miss|misses
+ > Is it perfect?
+! If the key is in the index, then every way out has to hide it: the window, the command line, Claude's connection, a copy of the file. Forget one and it leaks. If it's removed before storing, there's nothing to leak. That matters because whatever Claude reads goes to the cloud. It catches files like .env and things that look like keys, not every possible password.
+
+@ hidden-folder | Safety | 1 | project-memory/sources.py::scan
+? One of your folders is on a drive that isn't plugged in. Why doesn't the memory forget those files?
+** Not being able to see a folder isn't the same as the files being deleted. = not the same|cant see|cannot see|not deleted|unreachable|missing|unavailable|doesnt mean|difference|only gone|isnt the same|not being able|not an empty|dont know anything
+ > The files aren't there. How do you know they weren't deleted?
+** So everything from a folder that can't be opened is left as it was. = left|leave|leaves|keep|keeps|kept|stay|stays|untouched|skip|skips|as it was
+ > And what does it do in that case?
+! When it scans, a file that's gone counts as deleted. But if the whole folder can't be opened, I don't know anything about its files. So it returns that folder as hidden, and everything under it stays. A folder I can't see is not an empty folder.
+
+@ apart | The index | 1 | project-memory/remember.py::update_apart
+? The update runs in its own short-lived program, not inside the search window. What for?
+** Python hardly ever gives used memory back, but a program that ends frees everything. = memory|ram / back|free|frees|freed|release|ends|end|exit|gone|all
+ > What happens to the memory it used?
+** Closing the window in the middle doesn't stop the update. = close|closing|closed|window|quit / update|continue|continues|finish|finishes|keeps|not stop|doesnt stop|independent
+ > What if I close the window in the middle of it?
+* It runs at low priority, so you don't notice it. = priority|low|background|notice|slow
+ > Does it slow the laptop down?
+! Reading and indexing needs the word model and a lot of temporary memory. If the window did that itself, it would stay big for the rest of the day, because Python rarely returns memory. A separate process gives everything back the moment it ends. It also finishes its work if I close the window, and it runs at low priority.

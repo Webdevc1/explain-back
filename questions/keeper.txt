@@ -1,0 +1,71 @@
+folder: keeper
+name: Keeper
+
+@ reconcile | How it decides | 3 | keeper/engine.py::Engine.tick
+? Every two seconds the Keeper looks at everything that runs and works out what should be true. Why not simply react when a game starts or stops?
+** Events can be missed: the Keeper may start late, crash, or two things happen at once. = miss|missed|misses|lost|late|crash|crashed|started before|already running / event|events|start|game|keeper|something
+ > What if the game was already running when the Keeper started?
+** Comparing "should be" with "is" repairs any wrong state at the next look, whatever caused it. = compare|compares|should be|desired|target state|difference / repair|repairs|fix|fixes|correct|corrects|itself|next|again|self|heal|heals|whatever
+ > What happens two seconds after something went wrong?
+* It only changes the difference, so doing it again does no harm. = difference|only what|only change|nothing to do|no harm|idempotent|twice|again
+ > Isn't it wasteful to do that every two seconds?
+! If I only reacted to events, I'd have to catch every one. A game that was already running, a crash, a missed signal, and the state stays wrong forever. Instead it works out from scratch what should be true, compares that with what is, and changes the difference. Any mistake is repaired at the next look. It's the same idea Kubernetes uses.
+
+@ twelve-seconds | How it decides | 2 | keeper/core.py::ModeTracker
+? The Keeper goes into game mode immediately, but waits 12 seconds before it leaves. Why the difference?
+** Games close and reopen while they start up, or a launcher swaps into the real game. = close|closes|reopen|reopens|restart|restarts|launcher|flicker|briefly|short|swap
+ > What do games do while they start?
+** Without the wait, the AI model would be thrown off the GPU and loaded again several times. = model|ai|ollama|gpu / load|loaded|loading|unload|unloaded|again|back and forth|several|flicker
+ > What would that cost you?
+* Going in late hurts the game, going out late costs nothing. = late|early|cost|costs|hurt|hurts|harm|cheap|stutter|nothing|safe
+ > Which mistake is worse?
+! Many games close and open again while starting. If I left game mode at once, the AI model would be loaded onto the GPU just when the game needs it, and then thrown out again. Entering late means stutter, leaving late costs nothing, so I enter at once and leave only after 12 quiet seconds.
+
+@ two-limits | How it decides | 2 | keeper/core.py::AiGate
+? The small AI model may start when enough memory is free, but it stops at a different, lower limit. Why two numbers?
+** With one limit it would switch on and off all the time around that value. = on and off|flicker|flickers|flickering|flip|flips|back and forth|oscillate|bounce|constantly|start again|starts again|over and over|stop and start
+ > What happens with a single limit when memory hovers around it?
+** Starting the model uses memory itself, which pushes the free memory down again. = uses|takes|eats|itself|loading|starting|model / memory|ram|free|below|down
+ > What does starting the model do to the free memory?
+* That's called hysteresis, like a thermostat. = hysteresis|thermostat|heater|two thresholds|gap
+ > Do you know another thing that works like that?
+! The model itself needs more than a gigabyte. If it started and stopped at the same limit, starting it would push free memory under the limit, it would stop, memory would be free again, and it would start again. With two limits there's a gap in between where nothing changes. That's hysteresis, like in a thermostat.
+
+@ backoff | Crashes | 2 | keeper/core.py::Restarts
+? When Alcom crashes, the Keeper restarts him after 2 seconds, then 10, then 30, and then it gives up. Why?
+** If something is really broken, restarting at once would loop forever and eat the CPU. = loop|forever|endless|again and again|spin|constantly|eat|eats|cpu|broken
+ > What if he crashes immediately every time?
+** Waiting longer gives a temporary problem time to go away. = time|chance|temporary|recover|clear|settle|resolve|free up|goes away
+ > What is the waiting good for?
+* A normal exit isn't a crash: if you closed him yourself, he stays closed. = closed|close|yourself|on purpose|normal exit|exit code|exit|asked
+ > And if I closed him on purpose?
+! A crash can be a one-off, like a port that's still taken, so a quick first retry makes sense. If it happens again, waiting longer gives the problem time to clear. After the fourth crash in ten minutes it's really broken, and trying forever would only burn CPU. And it looks at the exit code: if I closed him myself, he stays closed.
+
+@ undo-first | Crashes | 2 | keeper/engine.py::Engine._priorities
+? Before the Keeper changes a program's priority, it writes the old value to a file. Why before, and not right after?
+show: keeper/engine.py | write_json(self.undo_file, [[*k | 3
+** If it crashed between the change and the note, nobody would know the old value any more. = crash|crashes|crashed|dies|power|between|middle|killed / old|original|before|value|know|lost|undo|note|forget
+ > What if it dies exactly between the two?
+** Written first, the worst case is undoing something that never happened, and that does no harm. = harmless|no harm|nothing|worst|never happened|safe|undo|restore / undo|first|written|note|file|log
+ > And if it dies after writing but before changing?
+* It's the same idea as a database's write-ahead log. = write ahead|wal|log|database|journal
+ > Where else is this trick used?
+! Think of a crash at the worst moment. If I change first and write later, a crash in between leaves Chrome at low priority and nobody knows what it was before. If I write first, the worst case is that I restore a value that was never changed, which does nothing. It's the write-ahead log idea from databases.
+
+@ pid-identity | Windows | 1 | keeper/core.py::Proc
+? Why does the Keeper remember a program by its process number and its start time, not just the number?
+** Windows reuses process numbers after a program has ended. = reuse|reused|reuses|recycle|recycled|again|another|new program|different
+ > What happens to a number when the program ends?
+** With just the number it could change or kill the wrong program. = wrong|another|different|innocent|other|instead|someone else / kill|change|priority|touch|program|process|app
+ > What could go wrong then?
+! Process numbers are recycled. If Alcom's number is 4,312 and he crashes, a moment later 4,312 can be a browser tab. If I only remembered the number, I might kill or slow down that one instead. Number plus creation time is unique.
+
+@ keeper-dies | Crashes | 2 | alcom-mate/light.js
+? The Keeper dies in the middle of a game. What happens to Alcom?
+** Alcom reads a small file the Keeper keeps rewriting, with the time in it. = file|state.json|state|reads|read / time|timestamp|every|keeps|rewrites|writes|updated|keeper
+ > How does Alcom know what mode it is?
+** When that file is older than 15 seconds, he ignores it and goes back to normal. = old|older|stale|15|fifteen|expired|not updated / normal|back|ignore|ignores|returns|default
+ > What does he do when nobody updates it any more?
+* So nothing has to be cleaned up; silence alone means normal. = silence|heartbeat|no cleanup|automatically|by himself|by itself|lease|nothing to clean
+ > Who tells him that the Keeper is gone?
+! The Keeper writes its decision into a small file every two seconds, with a timestamp. Alcom reads it. If the timestamp is more than 15 seconds old, he treats the Keeper as gone and goes back to full speed by himself. It's a heartbeat: the Keeper doesn't have to say goodbye for things to end up right.

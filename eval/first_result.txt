@@ -1,0 +1,56 @@
+  servellm/request-journey   score 7.1, should be 8.6
+    The request comes in over HTTP, the messages get tokenized with the chat template, then it goes in the queue. When it's its turn the whole prompt goes
+      gave 0, should be 0.5: The scheduler picks which sequences run this step and gives the new one cache blocks.
+  servellm/causal-mask   score 8.0, should be 2.0
+    There's a mask. The model shouldn't see the future words because it goes left to right.
+      gave 1, should be 0.0: Scores for later tokens are set to minus infinity before the softmax, so their weight becomes z
+      gave 1, should be 0.5: Because the model predicts the next token, and it must not see the answer.
+  servellm/gqa   score 2.0, should be 0.0
+    It groups the queries of different users together so they can be answered at once in a batch.
+      gave 0.5, should be 0.0: Several query heads share one key and value head.
+  servellm/sampling   score 0.0, should be 1.4
+    They're settings for creativity. Higher values make the model more creative.
+      gave 0, should be 0.5: Temperature divides the scores: low makes it safer, high makes it wilder, zero means always the
+  servellm/kv-why   score 0.9, should be 0.0
+    The KV cache stores the output of the model so when the same question comes again it doesn't have to compute it again.
+      gave 1, should be 0.0: Without it, every new token would mean running the whole text through the model again.
+  servellm/prefill-decode   score 5.0, should be 8.3
+    First the full prompt is processed in parallel, that's what you wait for until the first word shows up. Then it generates word by word, and that's the
+      gave 0, should be 1.0: Decode produces one token at a time, each needing the one before.
+  servellm/context-object   score 4.0, should be 8.0
+    Because there are two caches, the normal one and the paged one. If the attention was inside the model I'd have to write each model two times and at so
+      gave 0, should be 1.0: Otherwise there would be two copies of every model, and they'd drift apart.
+  servellm/schedule-step   score 5.7, should be 8.6
+    There's a budget of tokens for each step. First everybody who's already generating gets their token, and then if there's budget left and memory left t
+      gave 0, should be 1.0: Running requests go first: one token each if they're decoding.
+  servellm/chunked-prefill   score 6.0, should be 10.0
+    The big prompt gets split up, it only gets what's left over in the budget after the other ten took theirs. So it takes a few steps more, but if you'd 
+      gave 0, should be 1.0: The ten decoding requests get their token first in every step, so they keep streaming.
+  servellm/preemption   score 2.0, should be 0.0
+    Then the request fails with an out of memory error and the user has to send it again.
+      gave 1, should be 0.0: Its cache is recomputed later when it's admitted again.
+  servellm/leave-one-line   score 5.0, should be 0.0
+    Because Python starts counting from zero, so you need minus one or you'd go out of the list.
+      gave 1, should be 0.0: A prompt that's fully cached would leave no token to run.
+  servellm/cuda-graphs   score 1.4, should be 0.0
+    A CUDA graph shows you which operations take the most time on the GPU, like a profiler.
+      gave 1, should be 0.0: Nothing may be decided on the CPU inside the step: no .item(), positions and masks are computed
+  servellm/online-softmax   score 5.7, should be 8.6
+    You go through it block by block and remember the biggest score until now, the sum and the weighted values. And if there comes a bigger one you have t
+      gave 0, should be 1.0: They go through the keys in tiles or blocks and keep a running result.
+  servellm/quant-slow   score 5.0, should be 10.0
+    Since before each matrix multiplication all the weights have to be made into floats again, and that costs time too. You'd need your own kernel that do
+      gave 0, should be 1.0: To gain speed you need a kernel that unpacks and multiplies in one go.
+  servellm/spec-how   score 4.3, should be 10.0
+    There's a little model that quickly says what it thinks the next four words are, and then the real model looks at all four at once. As long as it agre
+      gave 0, should be 1.0: A small draft model guesses a few tokens ahead.
+      gave 0, should be 1.0: The big model checks all of them in one forward pass.
+  keeper/undo-first   score 4.0, should be 8.0
+    When it dies right between those two, you wouldn't know what the old priority was. The other way around you'd just set back something that was never c
+      gave 0, should be 1.0: Written first, the worst case is undoing something that never happened, and that does no harm.
+  project-memory/hidden-half   score 0.0, should be 8.0
+    Because if I improve it until those questions work, of course they work. That doesn't say anything about questions I haven't seen yet.
+      gave 0, should be 1.0: If you tune on a question, you can't use it to prove that it works.
+      gave 0, should be 1.0: You'd fit it to exactly those questions, and it wouldn't hold for new ones.
+by words          85% of 133 marks right   kappa 0.70   score off by 1.7 on average (too harsh by 0.7)   0.0 s each
+Ollama is not running, so only the word grader took the exam.

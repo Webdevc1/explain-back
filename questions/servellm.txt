@@ -1,0 +1,732 @@
+# ServeLLM. How to read this file: see questions/FORMAT.md
+folder: servellm
+name: ServeLLM
+
+# ---------------------------------------------------------------- the big picture
+@ what-is-it | The big picture | 3 | servellm/engine/engine.py::Engine.step
+? What is ServeLLM? Explain it to me like I've never heard of it.
+** It is an engine: software that loads a trained model's weights and runs them to produce text. = engine|software|program|system|server|runs / weights|trained model|model|llm
+ > Is it a model, or something that runs a model?
+** It serves many users at the same time, by putting their requests into shared batches. = many|multiple|several|lots|hundreds|concurrent|same time|at once / user|request|people|prompt
+ > What does it do that a simple generate loop doesn't?
+* The point is speed and memory: more tokens per second, less GPU memory, without changing the output. = fast|speed|quick|throughput|latency|efficient|tokens per second|tokens a second / memory|output|same|throughput|gpu|cheap|cheaper|vram
+ > What does it optimise for?
+x It is a model, or it learns and gets better over time. = is a model|auxiliary model|is a language model|learns|gets better|improves over time|trains itself
+ > It has no weights of its own and never learns. It runs somebody else's trained model.
+! ServeLLM is an inference engine I built from scratch in PyTorch. It loads a trained model's weights, like GPT-2 or SmolLM2, and runs them for many users at once. The work is in making that fast and cheap: a KV cache, continuous batching, paged memory, GPU kernels. Every optimisation is tested to give the same output as the plain version.
++ Which single idea in it buys the most speed, and what's your number?
+* CUDA graphs on top of continuous batching: up to 24 times one request at a time on the RTX 4060. = cuda graph|graphs|batching|continuous / 24|twenty four|16|sixteen|2011|2000|two thousand
+
+@ request-journey | The big picture | 3 | servellm/server.py::EngineLoop._run
+? A chat request arrives at your server. Walk me through everything until the first word comes back.
+** The messages are put into the chat format and turned into token ids. = token|tokenize|tokenizer|tokenized|ids|chat template|chat format
+ > What happens to the text before the model sees it?
+** The scheduler picks which sequences run this step and gives the new one cache blocks. = schedule|scheduler|queue|waiting|picks|admit|admitted / block|memory|cache|step|batch|sequence
+ > Who decides when it actually runs?
+** The model runs the prompt (prefill) in one shared forward pass with the other requests. = prefill|forward pass|forward|runs the model|model runs|pass|goes through the model
+ > Then what does the model do with it?
+* A token is sampled, turned back into text and streamed to the client. = sample|sampled|sampling|argmax|picks the token|next token / stream|text|detokenize|sent|send|client|back|sse
+ > How does it get back to the user?
+! The handler formats the messages with the chat template and tokenizes them. That becomes a sequence in the engine's waiting queue. Before each step the scheduler picks who runs within a token budget and gives new sequences their cache blocks. One forward pass runs every scheduled token from everybody. The last row of each sequence becomes logits, we sample a token, put it on that request's queue, and the handler turns it into text and streams it out.
++ What happens to its cache blocks when the request finishes?
+* They're freed at once, but stay cached for prefix reuse until the memory is needed. = free|freed|release|released|given back / reuse|cached|prefix|evict|until|stay|still|kept
+
+@ how-correct | The big picture | 3 | tests/test_parity.py
+? You wrote the model yourself. How do you know it's correct?
+** The outputs are compared with Hugging Face's implementation: same weights, same input, matching logits. = hugging face|huggingface|transformers|reference|original / logits|output|match|same|compare
+ > Correct compared to what?
+** Each optimisation is tested to leave the output unchanged, for example with and without the KV cache. = cache|batching|batch|optimization|optimisation|quantization|graph|speculative|paged|engine / same|unchanged|identical|equal|match|doesnt change|not change
+ > How do you know the KV cache didn't break anything?
+* The tests run on every push, about 115 of them. = test|tests|ci|github actions|pytest|every push|automated
+ > When do you find out if something breaks?
+! I load the same weights into my model and into Hugging Face's and check that the logits match. After that, every optimisation gets a test that says it changes nothing: the KV cache, batching, paging, preemption, graphs and speculative decoding must give exactly the same tokens as the plain version. There are 115 tests and the CPU ones run on every push.
+
+@ why-build | The big picture | 3 | docs/COMPARISON.md
+? vLLM exists and it's better. Why did you build your own?
+** To understand how it works by building the core ideas myself. = understand|learn|learning|learned|knowledge|how it works / build|building|built|scratch|myself|own|implement|vllm|inside
+ > What did you get that you wouldn't get from using vLLM?
+* It implements the same core ideas: paged attention, continuous batching, CUDA graphs. = paged|continuous batching|batching|cuda graph|paging|prefix caching|same ideas|kv cache
+ > What does it share with vLLM?
+* Honest limits: one GPU, two model families, and no fused quantized kernels. = one gpu|single gpu|limit|limits|limited|small|not production|only gpt|two model|no multi|doesnt support|does not support|slower
+ > Where does vLLM beat you?
+x It is faster or better than vLLM. = faster than vllm|better than vllm|beats vllm
+ > You never measured against vLLM. Claiming it is the quickest way to lose the room.
+! vLLM is what I'd use in production. I built this to understand what happens inside it, so I implemented the same core ideas myself: paged attention, continuous batching, prefix caching, CUDA graphs. Mine runs on one GPU with two model families, and I haven't benchmarked it against vLLM. I can tell you why each part exists because I had to make it work.
+
+@ limits | The big picture | 2 | docs/ARCHITECTURE.md
+? What is ServeLLM bad at? What would you fix next?
+** Prompt chunks are still attended one sequence at a time; only decoding is batched. = prompt|prefill|chunk|chunks / one at a time|one sequence|each sequence|separately|not batched|loop|individually
+ > What part of the attention is still slow?
+** Quantized weights are turned back into floats before each multiply, so they save memory but not time. = quantize|quantized|quantization|int8|int4|eight bit|8 bit / slow|time|speed|dequantize|float|not faster|only memory|kernel
+ > What about quantization?
+* It runs on one GPU only: no splitting a model across GPUs. = one gpu|single gpu|multi gpu|multiple gpus|tensor parallel|across gpus|parallelism
+ > What about a model that doesn't fit on your card?
+! Three honest limits. Prompt processing still handles one sequence at a time, only decoding is batched. Quantized weights are converted back to floats before every multiply, so I save memory but no time. And there's no tensor parallelism, so the model has to fit on one GPU. I'd fix the quantized kernel first.
+
+# ---------------------------------------------------------------- the model
+@ attention | The model | 3 | servellm/cache.py::dense_attention
+? What does attention actually compute, step by step?
+** Every query is compared with every key by a dot product, which gives a score. = query|queries|q / key|keys|k / score|dot product|compare|compared|similarity|multiply|multiplied|match|matched
+ > What are queries and keys for?
+** Softmax turns the scores into weights that add up to one. = softmax|percentages|probabilities|add up to one|sum to one|normalize
+ > What do you do with the raw scores?
+** The output is the values, blended by those weights. = value|values|v / weight|weighted|blend|sum|average|mix|combine|multiply
+ > Where does the actual information come from?
+* The scores are divided by the square root of the head size so softmax doesn't saturate. = square root|root|sqrt|divide|divided|scale|scaled
+ > There's a division in there. Why?
+! Each token makes a query, a key and a value. I take the dot product of the query with every key to get scores, divide by the square root of the head dimension so they don't get too big, and hide the future tokens. Softmax turns the scores into weights that add up to one, and the output is the weighted sum of the values.
++ What goes wrong if you leave out the division by the square root?
+* The scores grow with the head size, softmax becomes almost one-hot, and gradients vanish in training. = large|big|grow|bigger|high|huge / softmax|one hot|saturate|gradient|sharp|peaky|spiky
+
+@ causal-mask | The model | 2 | servellm/cache.py::blocked_mask
+? How do you stop a token from looking at the tokens after it, and why do you have to?
+** Scores for later tokens are set to minus infinity before the softmax, so their weight becomes zero. = minus infinity|negative infinity|infinity|triangular|upper triangle|above the diagonal / softmax|zero|score|scores|before|attention|weight
+ > How exactly is it done?
+** Because the model predicts the next token, and it must not see the answer. = predict|predicts|prediction|guess|next token|cheat|cheating|answer|future|generate
+ > Why is looking ahead a problem?
+* The same mask also hides padding when prompts of different lengths are batched. = padding|padded|pad
+ > What else does that mask hide?
+! I build a mask that's true above the diagonal, and set those scores to minus infinity before softmax, so they end up with zero weight. The model is trained to predict the next token, so seeing it would be cheating, and at generation time those tokens don't exist yet. The same mask hides padding.
+
+@ rope | The model | 2 | servellm/llama.py::apply_rope
+? GPT-2 and SmolLM2 tell the model about word order in different ways. What's the difference?
+** GPT-2 adds a learned position vector to each token's embedding. = gpt|gpt2|gpt two|learned|embedding|embeddings|adds|added|add / position|vector|embedding|token
+ > What does GPT-2 do?
+** RoPE rotates the queries and keys by an angle that depends on the position. = rotate|rotates|rotation|rotary|rotating|rope|angle / query|queries|key|keys|q|position|k
+ > And what does RoPE do?
+* So the score depends on how far apart two tokens are, not on where they stand. = far apart|distance|relative|difference|apart|between
+ > What does rotating buy you?
+x RoPE is applied to the values too. = rotates the values|values too|queries keys and values|q k and v
+ > Only q and k are rotated. The values carry content, not position.
+! GPT-2 has a table of learned position vectors and adds one to each token embedding at the start. SmolLM2 uses RoPE: it rotates the query and key vectors by an angle that grows with the position, in every layer. When you take the dot product, only the difference between the angles is left, so attention depends on how far apart two tokens are.
+
+@ gqa | The model | 2 | servellm/llama.py::LlamaAttention
+? What is grouped-query attention, and why does a serving engine care about it?
+** Several query heads share one key and value head. = share|shared|sharing|group|grouped|fewer / query|queries|head|heads / key|keys|value|values|kv|k v
+ > What exactly is shared?
+** So the KV cache is smaller, three times smaller with three query heads per KV head. = cache|kv cache|memory / small|smaller|less|shrink|shrinks|reduce|reduces|third|three times|save|saves
+ > What does that shrink?
+* With a smaller cache per user, more users fit in the same GPU memory. = more users|more requests|more sequences|many users|users / memory|fit|gpu|serve
+ > Why does serving care about that?
+! Instead of every query head having its own key and value head, a few query heads share one. The keys and values are what we keep in the KV cache, so three query heads per KV head makes the cache three times smaller. For serving that's a big deal, because cache memory decides how many users fit on the GPU.
+
+@ transpose-line | The model | 1 | servellm/weights.py::load_gpt2
+? This is in the code that loads GPT-2's weights. Why is it there?
+show: servellm/weights.py | if name.endswith(CONV1D_WEIGHTS): | 2
+** Hugging Face stores those GPT-2 weights as Conv1D, shaped input by output. = conv|conv1d|convolution|hugging face|checkpoint|stored|saved|stores
+ > What's different about those weights in the file?
+** PyTorch's Linear stores output by input, so they have to be transposed. = transpose|transposed|flip|flipped|swap|swapped|other way|opposite|reversed|out in|shape
+ > And what does nn.Linear expect?
+! Hugging Face's GPT-2 checkpoint stores four of the weight matrices in Conv1D layout, input by output. PyTorch's Linear wants output by input. So those four get transposed while loading.
++ One of those four is square, 768 by 768. Why is that the dangerous one?
+* If you forget to transpose it, the shape still fits and nothing crashes; the output is just garbage. = shape|square|fits|match|matches|same size / crash|error|silent|garbage|wrong|no error|notice
+
+@ sampling | The model | 2 | servellm/sampling.py::sample_next
+? Explain temperature, top-k and top-p, and in what order you apply them.
+** Temperature divides the scores: low makes it safer, high makes it wilder, zero means always the best token. = temperature / low|lower|high|higher|divide|random|wild|creative|safe|greedy|zero|sharp|flat
+ > What does temperature do to the scores?
+** Top-k keeps only the k best tokens. = top k|topk|k best|k highest|k tokens|k most
+ > And top-k?
+** Top-p keeps the smallest set of tokens whose probabilities add up to p. = top p|nucleus|topp / add up|adds up|sum|sums|cumulative|probability|probabilities|total|until
+ > And top-p?
+* Order: temperature first, then top-k, then top-p, then one random draw. = first|order|then / temperature
+ > In what order?
+! Temperature divides the logits: below one makes the top choice more likely, above one flattens it, and zero I treat as greedy. Then top-k keeps the k highest scores. Then top-p sorts what's left and keeps the smallest group whose probabilities add up to p. Then softmax and one random draw.
+
+@ top-p-line | The model | 1 | servellm/sampling.py::sample_next
+? In top-p, the code uses the probability before each token, not including it. Why?
+show: servellm/sampling.py | before = probs.cumsum | 2
+** So the top token always stays, even if it alone is over p. = top|first|best|highest|at least one|one token / stay|stays|keep|kept|always|remain|survive|never empty|never be removed|never removed|not removed|throw away|thrown away|left with nothing
+ > What would happen to a top token with 95 percent when p is 0.9?
+* The token that crosses the line is still included, so the set really adds up to p. = cross|crosses|crossing|reach|reaches|include|included|adds up|at least p|enough
+ > What about the token that crosses p?
+! "Before" is the total probability of everything ranked above. The first token has zero before it, so it can never be removed, even if it has 95 percent and p is 0.9. If I used the running total including the token itself, I could throw away the best token and be left with nothing.
+
+# ---------------------------------------------------------------- the KV cache
+@ kv-why | KV cache | 3 | servellm/cache.py::KVCache.update
+? What does the KV cache store, and why does that make generation faster?
+** It stores the keys and values of all earlier tokens, for every layer. = key|keys / value|values / earlier|previous|past|old|already|before|every token|all the tokens|seen|computed
+ > What exactly is inside it?
+** Without it, every new token would mean running the whole text through the model again. = recompute|recomputing|recalculate|again|redo|repeat|repeating|every time|from scratch|over and over|whole
+ > What would you have to do without it?
+** With it, each step only processes the one new token. = one new token|only the new|new token|one token|single token|only one|last token|just the new|newest|only the newest|only the last
+ > So what goes through the model in each step?
+* It pays with memory that grows with every token. = memory|ram|space|vram / grow|grows|more|cost|costs|trade|pay|bigger|uses|eats|longer
+ > What does it cost?
+x It stores the output, the text or the queries. = stores the output|caches the output|stores the text|stores the answer|stores the queries|query key and value|queries keys and values|q k and v
+ > Only keys and values. The query is only needed once, by the token that's asking.
+! It keeps the keys and values of every token we've already processed, for every layer. A new token needs those to attend to, and they never change, so recomputing them would be waste. With the cache, each step pushes only the new token through the model. In my benchmark that's 7.3 times faster on the CPU with a 256-token prompt. The price is memory, which grows with every token.
++ Why don't the old keys and values change when new tokens arrive?
+* Because of the causal mask: earlier tokens never look at later ones, so their results stay the same. = causal|mask|earlier|previous|past|old / later|future|never|dont look|cannot see|cant see|not see|change|same
+
+@ prefill-decode | KV cache | 3 | servellm/generation.py::stream
+? What are prefill and decode, and why do they behave so differently?
+** Prefill runs the whole prompt through the model in one pass. = prefill|prompt / whole|all|entire|one pass|at once|one go|together|parallel
+ > What's prefill?
+** Decode produces one token at a time, each needing the one before. = decode|decoding|generate|generating|generation / one token|one at a time|token by token|single|sequential|one by one
+ > And decode?
+* Prefill is limited by maths, decode by reading the weights from memory or by launching kernels. = compute|maths|math|calculation|arithmetic|memory|bandwidth|launch|launches|overhead|weights / decode|prefill|bound|limited|bottleneck|limit
+ > What limits each of them?
+* Prefill decides the time to the first token, decode the speed after that. = first token|time to first|ttft|start|first word / speed|after|rest|between|latency|tokens per second
+ > Which one does the user feel, and when?
+! Prefill takes the whole prompt in one forward pass and fills the cache. Decode then makes one token at a time, because each token depends on the previous one. Prefill does a lot of maths at once, so the GPU is busy. In decode there's hardly any maths, and you wait for weights to be read or kernels to be launched. The user feels prefill as the wait for the first word and decode as the typing speed.
+
+@ kv-size | KV cache | 2 | servellm/engine/paged_cache.py::PagedKVCache.bytes_per_block
+? How do you work out how much memory the KV cache needs? Use GPT-2 as the example.
+** Two (keys and values) times layers times KV heads times head size times tokens times bytes per number. = layer|layers / head|heads / byte|bytes|float|four|4|two|2|precision / token|tokens|length|sequence
+ > What do you multiply together?
+* For GPT-2 in float32 that's about 72 KB per token, or 72 MB for 1,024 tokens. = 72|seventy two|73|seventy three
+ > So how much is one full GPT-2 request?
+* float16 halves it, and grouped-query attention shrinks it further. = half|halves|halved|float16|fp16|sixteen|grouped|fewer heads
+ > How could you shrink it?
+! Keys and values, so two, times 12 layers, times 12 heads, times 64 numbers per head, times 4 bytes. That's about 72 kilobytes per token. A full 1,024-token request needs 72 megabytes, and reserving that for eight users is 576. My paged cache peaked at 82 in the same test because it only takes what it uses. float16 halves all of it.
+
+@ context-object | KV cache | 2 | servellm/cache.py::DenseContext
+? Your model code never does attention itself. It calls ctx.attend. Why did you design it like that?
+** The same model code runs on two kinds of cache: a normal one and the paged one in the engine. = same model|one model|same code|same model code|both|two|either|different|without a copy|swap|dense context / cache|caches|paged|dense|engine|context
+ > What does that let you swap?
+** Otherwise there would be two copies of every model, and they'd drift apart. = copy|copies|duplicate|twice|separate|drift|drift apart|maintain|two versions|repeat
+ > What's the alternative, and what's wrong with it?
+* CUDA graphs could be added later with a third context, without touching the models. = cuda graph|graph|graphs|static|third|later|new|add|extend
+ > Did it ever pay off later?
+! The model makes q, k and v and hands them to a context object. The context decides where they're stored and how attention runs. A dense context is used for tests and speculative decoding, a paged one in the engine. Without that I'd need a copy of each model per cache type and they'd drift apart. It paid off with CUDA graphs: that was just another context.
+
+@ left-padding | KV cache | 1 | servellm/generation.py::generate_batch
+? When you batch prompts of different lengths, you pad them on the left. Why not on the right?
+** So every prompt's last real token ends up in the same column. = last token|last|end|ends|same column|same position|same place|aligned|line up|lined up
+ > What lines up when you pad on the left?
+** The next token is predicted from that last column, so one read serves the whole batch. = next token|next|predict|logits|generate|new token|read
+ > Why does that matter for generating?
+* Padding is masked out and gets no position number. = mask|masked|ignore|ignored|not attend|position|positions|hidden
+ > Doesn't the padding confuse the model?
+! With left padding every prompt ends in the last column. That's where I read the logits for the next token, so one slice works for the whole batch and new tokens just get appended. With right padding, each row's last real token would be somewhere else. The padding is masked and doesn't count as a position.
+
+# ---------------------------------------------------------------- batching and scheduling
+@ why-batch | Batching | 3 | servellm/generation.py::generate_batch
+? Why is running 16 prompts together so much faster than one after the other?
+** Each step reads all the model's weights once, and that one read serves every prompt. = weight|weights|parameters|model / once|one time|shared|share|same|single|reused
+ > What happens only once per step, however big the batch is?
+** On the GPU, one prompt leaves it mostly idle, waiting for the next kernel launch. = gpu / idle|waiting|wait|waits|empty|unused|underused|utilization|busy|launch|parallel
+ > What is the GPU doing when you run just one prompt?
+* Your numbers: 17.8 times at 16 prompts and 62 times at 64 on the RTX 4060. = 17|seventeen|62|sixty two|5000|5,095|five thousand|18
+ > Do you have a number?
+x Batching makes each single request faster. = each request faster|single request faster|every request faster|latency goes down|lower latency for each
+ > It raises total throughput. A single request gets no faster, and often a bit slower.
+! Every decode step has to read all the weights and launch all the kernels, no matter how many prompts are in it. With one prompt you pay that for one token. With 16 you pay it once and get 16 tokens. On my GPU a small model leaves the card mostly waiting, so 16 prompts gave 17.8 times the throughput and 64 gave 62 times. It's total throughput that grows, one request alone doesn't get faster.
+
+@ continuous-batching | Batching | 3 | servellm/engine/scheduler.py::Scheduler.schedule
+? What is continuous batching, and what problem does it solve?
+** With static batching, the whole batch waits for its longest request. = static|normal batching|regular|whole batch|batch / wait|waits|waiting|longest|slowest|until|stuck|idle
+ > What's wrong with normal batching?
+** Continuous batching decides again at every step who is in the batch. = every step|each step|every token|each token|every iteration|each iteration|step by step
+ > How often does the batch change?
+** Finished requests leave immediately and new ones join immediately. = leave|leaves|exit|finished|done|removed / join|joins|enter|new|added|replace|replaced|slot
+ > What happens when one request finishes early?
+! In static batching you start a group together and everybody waits for the longest one, so short requests sit idle and new ones queue. Continuous batching picks the batch again before every single step. Finished requests leave right away and waiting ones take their place. In my engine that went from 4.6 times one-at-a-time with static batching to 7.4 with continuous on the GPU.
++ When you first ran it on the GPU, continuous batching lost to static batching. Why?
+* Paged attention looped over the sequences in Python inside every layer, so launches grew with every user. = loop|looped|python|per sequence|each sequence|one by one / layer|launch|launches|kernel|kernels|overhead|attention|slow
+
+@ schedule-step | Batching | 2 | servellm/engine/scheduler.py::Scheduler.schedule
+? What does your scheduler decide before each step, and in what order?
+** It hands out a token budget per step. = budget|limit|max tokens|maximum|token budget
+ > What is it handing out?
+** Running requests go first: one token each if they're decoding. = running|already running|active|decoding|existing|current / first|priority|before|one token|1 token
+ > Who gets served first?
+** Then waiting requests are admitted, as long as budget and memory allow. = waiting|new|queue|queued / budget|memory|room|space|allow|fit|left|enough
+ > And who comes after that?
+* If memory runs out, the newest running request is thrown out and put back in the queue. = preempt|preempted|preemption|kick|kicked|evict|evicted|thrown|newest|latest
+ > What if there's no memory left?
+! Each step has a token budget, 512 by default. Running requests go first: a decoding one needs one token, a long prompt gets a chunk of what's left. Then waiting requests come in while there's budget and cache memory. If memory runs out on the way, the newest running request is preempted and goes back to the front of the queue.
++ Why do running requests go before new ones?
+* So people who already see text streaming don't get stalls, and started work finishes and frees memory. = stream|streaming|stall|stalls|stuck|smooth|latency|finish|free|frees|starve
+
+@ chunked-prefill | Batching | 2 | servellm/engine/scheduler.py::Scheduler.schedule
+? Somebody sends a huge prompt while ten others are streaming. What happens, and why don't the ten notice?
+** The prompt is cut into chunks that fit the step's leftover token budget. = chunk|chunks|chunked|piece|pieces|split|cut|parts|part
+ > How is that prompt processed?
+** The ten decoding requests get their token first in every step, so they keep streaming. = first|every step|each step|keep|still|continue|priority / decode|decoding|stream|streaming|token|tokens|others|ten
+ > Who goes first in each step?
+* Without it, one step would process the whole prompt and everybody would freeze for that long. = freeze|freezes|frozen|stall|stalls|stuck|block|blocks|blocked|wait|spike|spikes|pause
+ > What would happen without that?
+! The step has a token budget. The ten running requests take one token each first. What's left goes to the big prompt as a chunk, so it's prefilled over several steps while the others keep getting a token per step. If I ran the whole prompt at once, that step would take ages and everybody's stream would freeze.
+
+@ preemption | Batching | 2 | servellm/engine/scheduler.py::Scheduler._preempt
+? The cache is full in the middle of generation. What does your engine do?
+** It preempts the newest running request: frees its blocks and puts it back in the queue. = newest|latest|last|most recent|preempt|preempted|preemption / free|frees|freed|release|queue|back|kick|removed
+ > Who has to go, and what happens to it?
+** Its cache is recomputed later when it's admitted again. = recompute|recomputed|recomputing|computed again|compute again|redo|recalculate|from scratch|again / keys|values|cache|later|when|back|room|admitted
+ > What happens to the work it had already done?
+* Recompute is simple and prefix caching makes it cheap; swapping to CPU memory means more code and PCIe traffic. = simple|simpler|cheap|cheaper|prefix|swap|swapping|cpu|pcie|copy
+ > Why not copy its cache to normal RAM instead?
+x The request fails or its generated text is lost. = request fails|is lost|loses its output|loses the text|starts over from nothing|gets an error
+ > The tokens it already wrote are kept. Only the cached keys and values are thrown away.
+! It throws out the newest running request. Its blocks are freed, it goes back to the front of the waiting queue, and when there's room its keys and values are computed again. The text it already generated is kept. I chose recompute over swapping to CPU memory because it's simple and prefix caching makes most of it free.
++ Why the newest and not the oldest?
+* It has the least work to redo, and the oldest ones are closest to finishing and freeing memory. = least|less|work|lose|redo|started / finish|finishing|done|oldest|memory|fair|starve|least|closest
+
+@ victim-line | Batching | 1 | servellm/engine/scheduler.py::Scheduler.schedule
+? When the scheduler looks for a victim to preempt, it skips sequences that are already scheduled in this step. What would break without that?
+show: servellm/engine/scheduler.py | victim = next( | 2
+** Their tokens are already in this step's batch, about to be written into their blocks. = already|batch|this step|scheduled|picked / token|tokens|block|blocks|slot|slots|run|written|write|table
+ > What has already been promised to them?
+** Freeing those blocks would hand them to someone else, and two sequences would write into the same memory. = free|freed|freeing|taken|given|release|gone|none / overwrite|corrupt|corrupted|same|two|someone else|another|crash|wrong|garbage|broken|other
+ > What happens to the blocks you just freed?
+! Sequences scheduled earlier in the loop are already in the batch for this step. If I preempt one, its block table is gone while the engine still wants to run it, and its freed blocks go to another sequence. At best it crashes, at worst two sequences write into the same memory. So a victim must be someone who isn't running this step.
+
+@ one-row | Batching | 2 | servellm/engine/engine.py::Engine.step
+? In the engine, sequences of different lengths run together without any padding. How?
+** All the scheduled tokens are flattened into one long row. = flatten|flattened|one row|single row|one long|concatenate|concatenated|line|side by side
+ > What shape does the input have?
+** Each token carries its own position and its own cache slot. = position|positions|slot|slots|index / own|each|every|its|carries
+ > How does each token know where it belongs?
+* Attention is done per sequence over its own blocks, so they never see each other. = own blocks|its own|block table|separate|separately|only its|never see|dont see|per sequence|itself
+ > What stops them from mixing in attention?
+! Every scheduled token from every sequence goes into one row. Next to it are two more rows: its position, and the physical slot where its keys and values go. The layers that work on single tokens don't care who's who. Only attention does, and there each sequence reads just its own blocks through its block table. So a 1-token decode and a 200-token prompt chunk can share a step without a single padding token.
+
+# ---------------------------------------------------------------- paged memory
+@ paged-why | Paged memory | 3 | servellm/engine/block_manager.py::BlockManager
+? Why does the KV cache need paging? What's wrong with one big array per request?
+** You don't know how long the answer will be, so you'd have to reserve the maximum. = reserve|reserved|reserving|max|maximum|longest|worst case|preallocate|allocate / length|long|know|unknown|request|token|memory|max|full
+ > How big would you make that array?
+** Most of that would never be used. = waste|wasted|wasting|unused|never used|empty|not used|fragmentation|useless
+ > And how much of it gets used?
+** With paging, the cache is cut into small blocks handed out as the sequence grows, and they don't have to be next to each other. = block|blocks|page|pages|chunk|chunks / grow|grows|needed|need|demand|when|contiguous|anywhere|scattered|next to
+ > What does paging do instead?
+* It's the same idea as an operating system's virtual memory, with a block table as page table. = operating system|os|virtual memory|page table|ram|process
+ > Where does the idea come from?
+! You never know how long an answer gets, so one array per request means reserving the maximum length, and most of it is wasted. In my test that would be 576 megabytes for eight users. With paging, memory is cut into blocks of 16 tokens and handed out as a sequence grows. A block table says where each piece is, like a page table in an operating system. Peak use in that test was 82 megabytes.
++ What waste is still left with paging?
+* Only the unfilled part of each sequence's last block, at most 15 tokens. = last block|last|end|final|partly|half / 15|fifteen|fill|filled|unfilled|empty|unused|waste|16|sixteen
+
+@ block-size | Paged memory | 1 | servellm/engine/engine.py::Engine.__init__
+? Your blocks hold 16 tokens. What gets worse if you make them much bigger, or much smaller?
+** Bigger blocks waste more: the last one is mostly empty. = big|bigger|large|larger / waste|wasted|empty|unused|fragmentation
+ > What's bad about 256?
+** Smaller blocks mean longer block tables and more bookkeeping. = small|smaller|tiny / table|tables|bookkeeping|overhead|management|more blocks|lookups|slow
+ > What's bad about 1?
+* Block size also decides how finely prefixes can be shared, because only full blocks are reused. = prefix|share|shared|sharing|reuse|reused|full block|full blocks
+ > What does it do to prefix caching?
+* The Triton kernel needs at least 16, because its matrix tiles must be that big. = triton|kernel|tile|at least 16|gpu
+ > Is there a hard lower limit?
+! Bigger blocks waste memory in the last block and make prefix sharing coarse, because only full blocks are shared. Smaller blocks give long tables and more bookkeeping per token. 16 is the usual compromise, and my Triton kernel can't go below 16 because its matrix tiles need that size.
+
+@ prefix-cache | Paged memory | 3 | servellm/engine/block_manager.py::BlockManager.allocate
+? Fifty users have the same long system prompt. How does your engine avoid doing that work fifty times?
+** Blocks with the same content are shared: the later requests point at the blocks the first one filled. = share|shared|sharing|reuse|reused|reuses|same block|same blocks|point|points / block|blocks|cache|cached|keys|prefix
+ > Where do the other 49 get their keys and values?
+** A full block is found by a hash of its tokens together with the hash of the block before it. = hash|hashes|hashed|hashing / token|tokens|previous|before|parent|chain|block
+ > How does it recognise that a block is the same?
+* Each block counts how many sequences use it, so it's only freed when nobody does. = count|counts|reference|references|ref|how many / free|freed|nobody|zero|use|using|users|raise|raises|goes up|plus one
+ > When can a shared block be freed?
+* In your test 88 percent of prompt tokens came from the cache. = 88|eighty eight|78|seventy eight
+ > How much did it save?
+x It compares or caches whole prompts, so the prompts must be identical. = whole prompt must|whole prompts|prompts must be identical|identical prompts|exact same prompt|caches the answer|caches the response|same question
+ > It works block by block. Two prompts only have to start the same way.
+! Every full block gets a hash made from its tokens and the hash of the block before it. When a new request comes in, I walk its prompt block by block and look up the hashes. As long as they match, it just points at the existing blocks and raises their reference count. Only the part after that is computed. With 16 requests sharing a 256-token system prompt, 88 percent of prompt tokens came from the cache.
++ Two requests share a block. Why can one never overwrite the other's data?
+* Only full blocks are shared, and new tokens always go into a new block, so a shared block is never written again. = full|only full|complete|filled / new block|never written|not written|read only|next block|new tokens|own block
+
+@ hash-chain | Paged memory | 2 | servellm/engine/block_manager.py::BlockManager.register_full_blocks
+? The hash of a block includes the hash of the block before it. Why isn't hashing the block's own 16 tokens enough?
+** The same 16 tokens after a different beginning have different keys and values. = different|differ|same tokens|same 16 / beginning|before|prefix|context|earlier|start|previous|came before
+ > Can two blocks with the same tokens hold different numbers?
+** With the chain, equal hashes mean the whole text up to there is equal. = whole|entire|everything|all|full / prefix|before|equal|same|up to|text|chain|history
+ > What does an equal hash guarantee then?
+* Keys and values depend on the position and on everything the token attended to. = position|positions|attend|attended|depends|depend|attention|layers
+ > Why do they depend on what came before?
+! Keys and values aren't just about the 16 tokens. After the first layer, each token has already mixed in everything before it, and its position counts too. The same 16 tokens in the middle of another text have different values. By chaining the hash, an equal hash means the whole prefix is equal, and I still only need one lookup per block.
+
+@ leave-one-line | Paged memory | 2 | servellm/engine/block_manager.py::BlockManager.allocate
+? Look at the minus one in this loop. What happens if you take it out?
+show: servellm/engine/block_manager.py | for i in range((len(tokens) - 1) // bs) | 3
+** A prompt that's fully cached would leave no token to run. = nothing|no token|no tokens|nothing left|fully cached|everything cached|all cached|completely|all of the prompt / cache|cached|run|compute|left|model
+ > Think of a prompt of exactly 32 tokens that was seen before.
+** The model has to run at least one token to get logits for the next one. = logit|logits|next token|output|predict|prediction|sample|at least one
+ > Why do you need to run anything at all if it's all cached?
+x The cache would be corrupted or run out of memory. = corrupt|corrupted|memory leak|overflow|out of memory
+ > Nothing breaks in memory. There is simply no output to sample from.
+! If a prompt is an exact multiple of 16 tokens and completely cached, all blocks would match and there'd be nothing to compute. But the cache holds keys and values, not logits. I need to push at least one token through the model to get the scores for the next token. The minus one makes sure the last block is always computed.
+
+@ release-line | Paged memory | 1 | servellm/engine/block_manager.py::BlockManager.release
+? When a sequence is finished, its blocks are released in reverse order. Why?
+show: servellm/engine/block_manager.py | for bid in reversed(table): | 3
+** Free blocks are reused oldest first, so what's released first is overwritten first. = first|oldest|order|earlier / evict|evicted|overwritten|reused|taken|gone|used again|released
+ > In what order do free blocks get taken again?
+** The end of a text is least likely to be shared; the beginning is most likely. = end|tail|last|back / start|beginning|prefix|front|system prompt|shared|share|reuse|likely
+ > Which end of a prompt will somebody else need again?
+* And if the first block is lost, all the ones after it are useless, because the lookup stops there. = first block|chain|stops|useless|break|breaks|lookup|cant find|rest
+ > What happens to the chain if its first block is gone?
+! Freed blocks keep their contents and go to the end of a free list, and new blocks are taken from its front. So whatever I release first gets overwritten first. The tail of a conversation is unique, the start is often a shared system prompt. And the lookup walks from the start, so losing block one makes the others unreachable. Releasing from the tail keeps the useful part longest.
+
+# ---------------------------------------------------------------- GPU
+@ launch-overhead | GPU speed | 3 | servellm/cuda_graph.py
+? On an RTX 4060 your model first ran at only 22 tokens per second, with a tiny 360M model. What was the problem?
+** Each token needs hundreds of tiny GPU kernels, launched one by one from Python. = hundreds|many|lots|tiny|small / kernel|kernels|operation|operations|launch|launches|ops
+ > What does one token look like from the GPU's side?
+** The GPU finishes each in microseconds and then waits for the next launch. = wait|waits|waiting|idle|sits / gpu|launch|next|cpu|python|kernel
+ > What is the GPU doing most of the time?
+** So it was limited by launch overhead, not by maths or memory. = overhead|launch|launching|cpu|python / not|limited|bottleneck|bound|maths|math|compute|memory
+ > So what was the bottleneck?
+* The proof: batching cost almost nothing extra, and Hugging Face was just as slow. = batch|batching|hugging face|huggingface|transformers|proof|same speed
+ > How do you know that was it?
+x The GPU was too slow or the model too big for it. = gpu too slow|gpu was slow|gpu is slow|gpu was too weak|model was too big|not enough vram|ran out of memory
+ > The opposite: the GPU was bored. It was waiting for Python.
+! One decode step is hundreds of small kernels, about a dozen per layer in 32 layers. Python launches them one at a time. The GPU finishes each in microseconds and then waits. So I was bound by launch overhead, not by maths or memory bandwidth. You could see it because a batch of 64 took hardly longer than a batch of one, and Hugging Face was just as slow. CUDA graphs fixed it: 21.8 to 114.9 tokens per second.
+
+@ cuda-graphs | GPU speed | 3 | servellm/cuda_graph.py::GraphedDecoder.capture
+? What is a CUDA graph, and what did you have to change so you could use one?
+** It records all the kernels of a step once and replays them with a single launch. = record|records|recorded|recording|capture|captured / replay|replays|replayed|one launch|single launch|once|again
+ > What does it record, and what does that save?
+** A replay uses exactly the same memory addresses and shapes, so nothing may move or grow. = same|fixed|exact|exactly|static / address|addresses|memory|shape|shapes|size|sizes
+ > What's the catch?
+** So the KV cache is allocated once at full size, instead of growing. = static|fixed|allocated once|preallocate|preallocated|full size|once / cache|kv
+ > What did that mean for the KV cache?
+* Nothing may be decided on the CPU inside the step: no .item(), positions and masks are computed on the GPU. = item|cpu|branch|branches|python|if statement|positions|mask / not|no|never|cant|cannot|dont|without|forbidden|inside|computed|must
+ > What else is forbidden inside the recorded step?
+! A CUDA graph records every kernel of a decode step with its arguments and memory addresses, and then replays the lot with one launch. The catch is that a replay repeats exactly what was recorded: same addresses, same shapes, no decisions on the CPU. So I allocate the cache once at full size and write into slots, and I compute positions and the mask on the GPU from a start position. The prompt still runs normally, because its length changes. SmolLM2 went from 21.8 to 114.9 tokens per second.
++ Why isn't prefill replayed as a graph too?
+* Every prompt has a different length, and a graph is only good for one shape. = length|lengths|different|varies|vary|size|shape / prompt|prompts|graph|fixed|shape|one|each
+
+@ engine-graphs | GPU speed | 2 | servellm/engine/graphs.py::DecodeGraphs.run
+? In the engine, the number of running sequences changes at every step, but a CUDA graph has a fixed size. How did you solve that?
+** The batch is padded up to a fixed size: 1, 2, 4, 8, up to 64, with one graph each. = pad|padded|padding|round|rounded|fixed / 64|sizes|size|power|powers|1 2 4|bucket|graph
+ > What do you do with 5 running sequences?
+** The padding rows write into a spare trash block that's never given to anyone, so they can't touch real data. = trash|spare|extra|dummy|garbage|junk / block|write|writes|data|real
+ > The padding rows still run. Where do they write?
+* Only steps where every sequence adds one token are replayed; steps with prompt chunks run normally. = decode only|only decode|decoding|one token|prompt|prefill|chunk|normally|normal
+ > Is every step replayed?
+* All graphs are recorded when the server starts, so no user waits for a recording. = start|startup|before|advance|warm up|warmup|beginning
+ > When are they recorded?
+! I record one graph per batch size: 1, 2, 4 and so on up to 64. A step with 5 sequences is padded to 8. The padding rows still run, so they're pointed at a trash block that the block manager never hands out, and they can't damage real data. Only decode-only steps are replayed, which was 328 of 352 in my benchmark. The server records all of them at startup. That took the engine from 7.4 to 16.7 times one request at a time.
+
+@ graph-pool | GPU speed | 1 | servellm/engine/graphs.py::DecodeGraphs.capture_all
+? Your engine records several CUDA graphs, but they all share one memory pool. Why is that safe, and why record the largest first?
+** They never run at the same time, so their scratch memory can overlap. = never|not|one at a time|one after / same time|together|at once|parallel|overlap|simultaneously
+ > When would sharing go wrong?
+** Each graph's output is read before the next one runs. = output|result|logits / read|used|copied|before|next
+ > What about the results they leave behind?
+* The largest first sizes the pool once; the smaller ones then fit inside it. = largest|biggest|big / fit|fits|inside|enough|size|sized|once|grow
+ > And why start with the biggest?
+! Graphs run one after the other, never at the same time, and I read the logits of one before replaying the next. So their temporary memory can overlap. If I record the biggest first, the pool is made big enough once and all the smaller graphs fit inside.
+
+@ triton-why | GPU speed | 2 | servellm/kernels.py::rmsnorm
+? Why did you write your own GPU kernels in Triton when PyTorch already has these operations?
+** Several PyTorch operations each read from and write to slow GPU memory. = memory|read|reads|write|writes|load|loads / each|every|several|separate|five|multiple|many|times
+ > What does PyTorch do for one RMSNorm?
+** A fused kernel loads the data once, does all the steps, and writes once. = fuse|fused|one kernel|single kernel|together|combine|combined|one pass / once|one|load|write
+ > And what does yours do?
+* It also means one launch instead of several. = launch|launches|overhead|fewer
+ > What else gets cheaper?
+* RMSNorm got 44 times faster; attention matches PyTorch's own fused version but doesn't beat it. = 44|forty four|22|27|level|same as|sdpa|matches
+ > How much did it help? Be honest.
+! RMSNorm in plain PyTorch is about five operations: square, mean, inverse square root, multiply, scale. Each is its own launch and moves the data through slow memory again. My Triton kernel loads the row once, does all of it and writes once. That was 44 times faster in half precision. To be honest about attention: mine beats the naive version by 22 to 27 times, but it's level with PyTorch's built-in fused attention.
+
+@ online-softmax | GPU speed | 2 | servellm/kernels.py
+? Your attention kernels never hold all the scores in memory at once, but softmax needs all of them. How can that work?
+** They go through the keys in tiles or blocks and keep a running result. = tile|tiles|block|blocks|chunk|chunks|piece|pieces|part|parts / running|keep|keeps|so far|accumulate|total|update
+ > How do they go through the keys?
+** They keep the running maximum, the running sum of exponentials and the running weighted sum of values. = max|maximum|biggest|largest / sum|total
+ > What three things do they remember?
+** When a bigger maximum shows up, everything so far is rescaled. = rescale|rescaled|scale|scaled|adjust|correct|multiply|alpha / max|maximum|bigger|larger|new
+ > What happens when a later score is bigger than all before?
+* So the full token-by-token score matrix is never written to memory. = matrix|t by t|quadratic|full|never written|not stored|memory
+ > What does that save?
+! It's called online softmax. The kernel walks over the keys tile by tile and keeps three things per query: the largest score so far, the sum of the exponentials, and the weighted sum of the values. If a new tile has a bigger score, I multiply the old sums by e to the old maximum minus the new one, so everything is on the same scale. At the end I divide by the sum. The full score matrix never has to exist in memory.
++ Why track the maximum at all? Why not just sum up the exponentials?
+* Large scores would overflow; subtracting the maximum keeps the exponentials at one or below. = overflow|overflows|infinity|inf|too big|huge|explode|numerical|stable|stability
+
+@ paged-kernel | GPU speed | 2 | servellm/kernels.py::paged_decode_attention
+? Your PagedAttention kernel made decode attention 10.7 times faster. What did it stop doing?
+** Before, every sequence's blocks were copied into one big padded tensor first. = copy|copied|copying|gather|gathered|gathering / block|blocks|tensor|padded|before|cache|first
+ > What happened before each attention call?
+** The kernel reads the blocks directly where they are, through the block table. = direct|directly|in place|where they are|where it is|where it sits|where they sit|straight|without copying|skips the copy / block|blocks|table|cache|memory
+ > And how does the kernel get at the data?
+* No work is wasted on padding: each sequence costs only its own length. = padding|padded|pad|own length|longest|short|waste
+ > What about short sequences next to long ones?
+! Before, I gathered every sequence's scattered blocks into one dense tensor, padded to the longest, and then ran normal attention on it. The kernel skips the copy. For each sequence and KV head it walks the block table, loads each 16-token block where it sits and keeps a running softmax. There's no copying and no work on padding. For 32 sequences of 64 to 1,024 tokens it went from 2.45 to 0.23 milliseconds.
+
+@ half-precision | GPU speed | 2 | servellm/loader.py::load_model
+? You switched to float16. When did it help, when didn't it, and why?
+** It halves the bytes of weights and cache. = half|halves|halved / byte|bytes|memory|weights|cache|size
+ > What does float16 change?
+** Without CUDA graphs it changed almost nothing, because launches were the limit, not bytes. = without|before|on its own|alone|by itself|first / launch|launches|overhead|nothing|no difference|not faster|same speed|almost nothing
+ > Why did it do nothing at first?
+** With graphs the limit is reading memory, so half the bytes pays off. = with graphs|graph|graphs|after / memory|bandwidth|bytes|read|reading|faster|weights
+ > And when did it start to pay?
+! float16 halves the bytes of every weight and every cached key and value. On its own it did nothing, 96 against 99 tokens per second, because the step was limited by launching kernels, not by moving bytes. Once CUDA graphs removed the launches, reading memory became the limit, and then half the bytes really counted: the engine went from 1,360 to 2,011 tokens per second. You have to fix the bottleneck you actually have.
+
+@ near-tie | GPU speed | 1 | check_divergence.py
+? You say optimisations never change the output, but in float16 one prompt came out differently with CUDA graphs. Explain that.
+** The two best tokens had almost the same score, a near-tie. = tie|near tie|almost the same|almost equal|very close|nearly equal|close / token|tokens|score|scores|choice|choices|logit|logits
+ > What was special about that token?
+** The graph adds the same numbers in a different order, and float16 rounding tipped it. = round|rounding|rounded|precision / order|different|tip|tipped|flip|flipped|float16|half
+ > Why would the same maths give another winner?
+* You measured it: a gap of 0.016 there, against a usual gap of about 4. = 0.016|point zero|gap|measured|4.16|four|script
+ > How do you know it's not just a bug?
+! At that token, " it" and " a" scored 0.016 apart, which is one rounding step in float16. The graphed path adds the same numbers in a different order, so the rounding went the other way and tipped a near-tie. The usual gap in that answer is about 4. I wrote a script that shows exactly that. In float32 every run matches token for token.
+
+# ---------------------------------------------------------------- quantization
+@ quant-int8 | Quantization | 3 | servellm/quant.py::QuantLinear
+? How does your int8 quantization work?
+** Each weight is stored as an 8-bit whole number plus a scale to turn it back. = 8 bit|eight bit|int8|integer|whole number|one byte|255|256|127 / scale|scales|factor|multiply|scaling
+ > What do you store instead of the float?
+** There's one scale per output row, from the largest weight in that row. = per row|each row|one scale|per channel|every row|row / largest|biggest|max|maximum|scale|absolute
+ > How do you choose the scale?
+** Before the multiply, the weights are turned back into floats. = back|convert|converted|dequantize|dequantized|float|floats / before|multiply|matmul|float|floats
+ > What happens when you use them?
+* GPT-2 went from 475 to 232 MB with unchanged perplexity. = 475|232|half|perplexity|quality|same quality|no loss
+ > What did it cost in quality?
+x It makes the model faster. = makes it faster|makes the model faster|runs faster|speeds up|speeds it up|is faster
+ > Not here. Converting back before each multiply costs time. It saves memory only.
+! For every output row I take the largest absolute weight, divide by 127, and that's the scale. Each weight becomes a whole number from minus 127 to 127, one byte. Before the matrix multiply I turn them back into floats. GPT-2 went from 475 to 232 megabytes and perplexity didn't move. It saves memory, not time.
++ int8 is a quarter of float32, but the model only got half as big. Why?
+* The embedding table isn't quantized: it's an nn.Embedding, not a Linear layer. = embedding|embeddings|vocabulary|vocab|not everything|not quantized|only linear|linear layers
+
+@ quant-int4 | Quantization | 2 | servellm/quant.py::QuantLinear
+? For int4 you use one scale per group of 128 weights instead of one per row. Why?
+** With 4 bits there are only 16 levels, so one outlier would flatten all the other weights in its row. = outlier|outliers|one big|one large|extreme|biggest / row|others|rest|weights|ruin|spoil|zero|everything|scale
+ > What does one huge weight do to the rest of its row?
+** With small groups, an outlier only hurts its own group. = group|groups|128|small / only|own|limited|contain|contained|damage|hurts|local
+ > How do groups help?
+* Two weights are packed into one byte. = two|2|pack|packed / byte|bytes
+ > How do you store half a byte?
+* It still cost quality: perplexity went up 17 percent. = 17|seventeen|19|nineteen|worse|perplexity|quality|loss
+ > Did it work?
+! Four bits give 16 levels. The scale comes from the largest weight, so one outlier makes the steps so wide that everything else in its row rounds to nearly nothing. With a scale per 128 weights, an outlier only ruins its own group. Two weights go into one byte. I have to be honest: perplexity still went up 17 percent on GPT-2, so simple int4 isn't free.
+
+@ quant-slow | Quantization | 2 | servellm/quant.py::QuantLinear.forward
+? Your quantized model is smaller, but not faster. Why not?
+** The whole matrix is converted back to floats before every multiply, and that's extra work. = convert|converted|converting|dequantize|dequantized|dequantizing|back to float|float / extra|work|time|every|each|cost|costs|before|slow
+ > What happens in every forward pass?
+** To gain speed you need a kernel that unpacks and multiplies in one go. = kernel|fused|fuse|one go|at once|together|combined|directly / multiply|matmul|dequantize|unpack|gpu|quantized
+ > What would it take to make it faster?
+! Every forward pass first turns the whole quantized matrix back into floats, writes it to memory and then multiplies. So I read less from storage but do more work. The speed win needs a fused kernel that unpacks small pieces on the chip while it multiplies, so only the small version crosses the memory bus. That's on my list.
+
+@ perplexity | Quantization | 2 | eval_perplexity.py::perplexity
+? You measured quality with perplexity. What is it, and what are its limits?
+** It says how surprised the model is by real text; lower is better. = surprise|surprised|surprising|uncertain|expected|predict|predicts|how well / text|word|words|token|tokens|lower|real
+ > What does a low number mean?
+* It's e to the average loss per token. = exponential|exp|e to the|average|loss|cross entropy|log
+ > How is it calculated?
+* It doesn't tell you whether answers are true or useful; it only compares versions of the same model fairly. = useful|true|correct|answers|quality|doesnt|does not|not|only compare|same model|tasks
+ > What does it not tell you?
+! It's how surprised the model is by real text, here a piece of WikiText. Technically it's e to the average cross-entropy per token. Lower is better. GPT-2 scored 42.18 in float32, 42.17 in int8 and 49.51 in int4. It's good for comparing versions of the same model, but it doesn't tell you if the answers are true or useful.
+
+# ---------------------------------------------------------------- speculative decoding
+@ spec-how | Speculative decoding | 3 | servellm/speculative.py::speculative_generate
+? How does speculative decoding work?
+** A small draft model guesses a few tokens ahead. = small|smaller|draft|little|cheap / guess|guesses|draft|predict|propose|proposes|ahead
+ > Who makes the guesses?
+** The big model checks all of them in one forward pass. = big|bigger|large|larger|target|main / check|checks|verify|verifies|one pass|single pass|one forward|at once|together
+ > What does the big model do?
+** Guesses are kept up to the first one the big model disagrees with; there it puts its own token. = accept|accepted|keep|kept|keeps|agree|agrees|match|matches / until|first|wrong|reject|rejected|disagree|disagrees|rest|own
+ > What if the third guess is wrong?
+* The output is exactly what the big model alone would produce. = exact|exactly|same|identical / output|big|target|alone|text|tokens
+ > Does the quality suffer?
+x The small model writes the easy parts and the big model the hard parts. = easy parts|hard parts|easy words|splits the work
+ > Every token is checked by the big model. The small one only suggests.
+! A small draft model guesses, say, four tokens ahead. The big target model then scores all four in one forward pass, which costs about as much as making one token. I keep the guesses as long as they match what the target would have picked, and at the first mismatch I take the target's own token. So every pass gives at least one token and often several, and the output is exactly the target's.
++ If all the guesses are right, how many tokens do you get from one pass of the big model with 4 guesses?
+* Five: the four guesses plus one bonus token from the last position. = five|5|bonus|plus one|extra
+
+@ spec-exact | Speculative decoding | 2 | servellm/speculative.py::speculative_generate
+? With temperature above zero, how can speculative decoding still give exactly the big model's distribution?
+** A guess is accepted with probability p over q, target over draft, at most one. = probability|chance|probabilities / target|big|p|ratio|over|divided|draft|q|accept|accepted
+ > When is a guess accepted?
+** If it's rejected, you sample from what's left over: target minus draft, cut off at zero. = reject|rejected|rejection|if not / left|leftover|remaining|residual|minus|difference|subtract|resample|rest
+ > And what do you do when it's rejected?
+* The two together add up to exactly the target's probabilities. = add up|adds up|exact|exactly|together|sum|same distribution|equal|proof|correct
+ > Why does that come out exactly right?
+! It's rejection sampling. The draft picks a token with probability q, the target would give it p. I accept with probability p over q, capped at one. If I reject, I draw from the leftover, p minus q with negatives set to zero and rescaled. Tokens the draft likes too much are thrown out just often enough, and the leftover fills in what it likes too little. Add both up and you get exactly p.
+
+@ spec-loses | Speculative decoding | 3 | benchmark_speculative.py
+? Your speculative decoding was slower than normal for a long time. Why, and what changed?
+** The draft model has almost as many layers as the target, so each draft token cost almost as many kernel launches. = layer|layers|launch|launches|kernels|30|32|thirty / draft|small|target|same|almost|many|cost
+ > What did one draft token cost compared to a real one?
+** CUDA graphs removed the launch cost, so what counts now is reading the weights. = graph|graphs|cuda / launch|launches|overhead|memory|weights|reading|cost|removed|gone
+ > What changed that?
+** With a 1.7B target the draft is about 12 times cheaper, and it's 1.39 times faster. = 1.7|bigger target|larger target|big target|12 times|twelve|1.39|1.4|size difference|much bigger
+ > And with which models did it finally win?
+x It always makes generation faster. = always faster|always makes it faster|always makes generation faster|always speeds up|guaranteed faster
+ > You measured 0.6 times with the 360M model. It only pays when the draft is much cheaper than the target.
+! With SmolLM2-360M as target and the 135M as draft, it ran at 0.6 to 0.7 times normal speed. The draft has 30 layers and the target 32, and the cost was launching kernels, so a guess cost nearly as much as the real thing. CUDA graphs took the launches away, but the draft was still only 2.7 times smaller. With the 1.7B target the draft is about 12 times cheaper to read, 61 percent of guesses are accepted, and it's 1.39 times faster than the graphed target alone.
+
+@ bandwidth-ceiling | Speculative decoding | 2 | docs/ARCHITECTURE.md
+? For your 1.7B model, normal decoding can't go above about 75 tokens per second on your laptop, however good the code. Where does that number come from?
+** Every token means reading all the weights once, 3.4 GB in float16. = read|reads|reading / weight|weights|3.4|model|gigabytes|all
+ > What has to happen for every single token?
+** The GPU's memory delivers 256 GB per second, and 256 divided by 3.4 is 75. = 256|bandwidth|memory speed|per second / divide|divided|75|seventy five|by|speed|limit
+ > How fast can the card read?
+* Speculative decoding gets past it, because one read yields more than one token. = speculative|speculation|draft|batching|batch / more than one|several|multiple|per read|past|beat|80
+ > So how did you get 80?
+! For each token the GPU has to read all the weights, 3.4 gigabytes in float16. The RTX 4060 Laptop reads 256 gigabytes per second. 256 over 3.4 is about 75, so that's the ceiling at one token per read. Speculative decoding reached 80.7 because one read of the weights gives more than one token. Batching breaks it the same way.
+
+@ spec-rollback-line | Speculative decoding | 1 | servellm/speculative.py::speculative_generate
+? When all guesses are accepted, the draft model has to run once more. What for?
+show: servellm/speculative.py | the draft never saw its last guess | 3
+** The draft produced its last guess but never took it as input, so its cache misses that token. = last|final / input|never|not|saw|processed|fed|missing|cache|run
+ > Which token is missing from the draft's cache?
+** Both caches must hold exactly the accepted tokens before the next round. = both|same|sync|in step|equal|match / cache|caches|tokens|length|next round
+ > Why does that matter for the next round?
+! To make four guesses, the draft takes in the last token and its first three guesses. The fourth comes out, but it never goes in. If all four are accepted, the draft's cache is one token short of the target's. So I feed it that last guess. Both caches have to hold exactly the accepted text before the next round starts.
+
+# ---------------------------------------------------------------- server
+@ engine-thread | The server | 2 | servellm/server.py::EngineLoop
+? Fifty HTTP requests come in at the same time. How do they share one engine without stepping on each other?
+** One background thread runs the engine step after step; the handlers never touch the model. = one thread|background|single thread|own thread|separate thread|loop
+ > Who actually runs the model?
+** Each request adds its sequence under a lock and then waits on its own queue for tokens. = queue|queues / own|each|wait|waits|token|tokens|read|reads
+ > How does a request get its tokens back?
+* A lock makes sure nobody changes the engine in the middle of a step. = lock|locks|locked|mutex|thread safe
+ > What if a request arrives in the middle of a step?
+* When there's no work the thread sleeps until a request wakes it. = sleep|sleeps|wake|wakes|event|idle|no work|busy
+ > What does that thread do when nobody's there?
+! One background thread runs engine.step in a loop, and only that thread runs the model. A request takes the lock, adds its sequence, gets its own queue and waits. After each step the loop puts every new token into the right queue. All fifty share the same forward passes. When there's no work the thread sleeps on an event, so it doesn't burn CPU.
+
+@ client-leaves | The server | 2 | servellm/server.py::create_app
+? A user closes the browser in the middle of an answer. What happens in your server?
+** The streaming generator is closed, and its finally block runs. = finally|closed|close|generator|disconnect|disconnected|detect|detects|notice|notices|stops
+ > How does the server notice?
+** It aborts the sequence, so its cache blocks are freed for others. = abort|aborts|aborted|cancel|cancels|cancelled|stop|stopped|removed / block|blocks|cache|memory|free|frees|freed|others
+ > And what does it clean up?
+* Otherwise the engine would keep generating text nobody reads. = keep generating|nobody|waste|wasted|no one|useless|for nothing|continue
+ > What would happen without that?
+! The response is a generator. When the client goes away it gets closed, and the finally block checks whether the sequence is finished. If not, it aborts it: the sequence leaves the scheduler and its cache blocks are freed at once. Without that the engine would keep writing an answer nobody reads and hold memory others are waiting for.
+
+@ detokenizer | The server | 1 | servellm/tokenizer.py::Detokenizer.push
+? While streaming, your server sometimes holds a token back instead of sending it. Why?
+** One character can be split over several tokens, like an emoji or a Hindi letter. = character|characters|emoji|letter|letters|byte|bytes|unicode|hindi|utf / split|several|multiple|half|part|two|more than one|incomplete
+ > What can be cut in half between two tokens?
+** Sent too early it would show up as a broken symbol, so it waits for the next token. = wait|waits|next|until|hold|holds / broken|complete|question mark|symbol|garbage|weird|rest|whole
+ > What would the user see otherwise?
+! Tokens are pieces of bytes, not of characters. An emoji or a Hindi letter can take several tokens. If I decoded half of one, the user would see a broken symbol. So if the text ends in a replacement character, I send nothing and wait for the next token.
+
+# ---------------------------------------------------------------- structured output
+@ json-guarantee | Structured output | 3 | servellm/structured.py::JsonConstraint.apply
+? How can you guarantee that the model's reply is valid JSON?
+** Before each token is picked, every token that would break the JSON gets a score of minus infinity. = before|every step|each step|each token / minus infinity|negative infinity|mask|masked|block|blocked|forbid|forbidden|remove|removed|disallow|not allowed|zero|allowed
+ > What happens before each token is chosen?
+** The schema is compiled into an automaton that knows what may come next. = automaton|state machine|states|state|grammar|automata|pushdown|schema / next|allowed|valid|schema|compiled|knows|follow
+ > How do you know which tokens would break it?
+* So it can't go wrong, instead of hoping or retrying. = guarantee|guaranteed|cant|cannot|impossible|never|always|retry|retrying|100|hundred
+ > Why not just ask nicely and retry when it fails?
+* Greedy, temperature and top-p still work, just among the valid tokens. = temperature|top p|sampling|greedy|still work|among
+ > Does sampling still work?
+x The prompt tells the model to write JSON, or the reply is checked afterwards. = tell the model|ask the model|prompt it|check it afterwards|checks afterwards|validate afterwards|parse it after|fix it after
+ > That's hoping. The guarantee comes from masking tokens before sampling.
+! The JSON schema is compiled into a pushdown automaton. Its state says where we are, like "inside a string" or "after the key age". Before every token, I set all tokens the automaton can't accept to minus infinity, and then sample as usual. The model literally can't pick a token that breaks the JSON. In my test it went from 57 percent valid to 100 percent.
++ Can the content still be wrong?
+* Yes: the structure is guaranteed, not the truth of the values. It can put a wrong age in the right field. = yes|wrong|content|values|value|truth|true|facts|nonsense|structure|only
+
+@ json-stack | Structured output | 1 | servellm/structured.py::Grammar._step
+? Why isn't a regular expression enough to check JSON? What do you use instead?
+** JSON can be nested to any depth, and you have to remember what's still open. = nest|nested|nesting|depth|deep|inside|brackets|braces / remember|open|close|match|any|count|track|keep
+ > What does JSON have that a regular expression can't follow?
+** So the state is a stack: a pushdown automaton. = stack|pushdown
+ > What kind of memory do you need for that?
+! JSON nests: an object in an array in an object. To know whether a closing bracket is allowed, you have to remember everything that's still open, and a finite automaton can't count arbitrarily deep. So my state is a small stack of frames, a pushdown automaton. Opening something pushes, closing it pops, and an empty stack means the JSON is complete.
+
+@ json-fast | Structured output | 2 | servellm/structured.py::TokenIndex.allowed
+? GPT-2 has 50,000 tokens. How do you check which are allowed at every step without being terribly slow?
+** The vocabulary is a trie, so tokens with the same beginning are checked together. = trie|tree|prefix tree / same|share|shared|prefix|beginning|together|start|once
+ > How are the tokens organised?
+** A whole branch is dropped at its first bad character. = branch|branches|drop|dropped|cut|skip|skipped|prune|pruned|subtree|stop
+ > What does that save when a character is wrong?
+** Allowed sets are cached per state, and states repeat all the time. = cache|cached|caches|remember|saved / state|states|repeat|repeats|again|same
+ > Do you do this work at every single step?
+* Inside a string, nearly all tokens are fine and are allowed in one go. = string|strings|inside / all|most|nearly|almost|plain|one go|normal
+ > What about long strings?
+! The vocabulary sits in a character trie. I walk it together with the automaton, so tokens with the same beginning are tested once, and a wrong character cuts off a whole branch. Inside a string almost every token is fine, so about 49,700 plain ones are allowed in one go and only the 500 or so with quotes or backslashes are walked. And the result is cached per state. A whole reply costs about 50 milliseconds the first time and almost nothing after.
+
+# ---------------------------------------------------------------- numbers
+@ how-measured | Numbers | 3 | bench_engine.py
+? You claim up to 24 times faster. Faster than what, and how did you measure it?
+** Compared with the same engine and model handling one request at a time. = one request|one at a time|single request|one by one|sequential|baseline
+ > What's the baseline?
+** 32 requests with different prompt and output lengths, at most 8 at once, counting useful tokens per second. = 32|thirty two|requests|different lengths|tokens per second|useful / request|requests|length|lengths|8|eight|same|token|tokens
+ > What was the workload?
+* On an RTX 4060 laptop with GPT-2 in float16. = 4060|rtx|laptop|gpt|float16|half precision
+ > On what hardware, with which model?
+* It's a small model; a bigger one gains less, because it isn't limited by launches. = small model|small|bigger model|larger model|less|tiny|not the same|wouldnt
+ > Would you get 24 times with a 70B model?
+x It's 24 times faster than vLLM or than ChatGPT. = than vllm|than chatgpt|than openai|than hugging face
+ > The baseline is your own engine doing one request at a time. Against Hugging Face it's 7 times, on another test.
+! The baseline is the same model answering one request at a time. The load is 32 requests with prompts of 16 to 96 tokens and outputs of 8 to 128, at most 8 running at once, on an RTX 4060 laptop, GPT-2 in float16. One at a time gives 83 tokens per second, continuous batching with CUDA graphs gives 2,011, which is 24.2 times. It's a small model, so a lot of that is launch overhead going away. A big model would gain less.
+
+@ hardest-bug | Numbers | 2 | servellm/engine/graphs.py
+? Tell me about a result that surprised you, and how you found the reason.
+** A concrete surprise with a number, such as continuous batching losing to static batching on the GPU, 1.3 against 4.9 times. = slower|lost|worse|surprised|surprise|unexpected|expected|lose|losing / 1.3|4.9|0.6|22|21|batching|speculative|float16|int4|times|percent
+ > Give me one result that went against what you expected.
+** The reason, found by measuring: the time went into launching kernels, not into maths. = launch|launches|overhead|python|loop|per sequence|kernel|kernels|measure|measured|profile|profiled
+ > How did you find out why?
+** What you changed, and what it did to the number. = fix|fixed|changed|batched|graph|graphs|after|then|now / times|faster|5|11|16|tokens|better|improved|number
+ > What did you do about it?
+! Continuous batching is supposed to beat static batching, and on the CPU it did. On the GPU it lost badly: 1.3 times against 4.9. The attention code looped over the sequences in Python inside every layer, so every extra user meant more kernel launches. I changed it so all decoding sequences are attended in one call, and that alone brought it to 5.0. Then I recorded the whole step as a CUDA graph, and it went to 11.8, later 16.7.
+
+# ---------------------------------------------------------------- found by matters.py: important code without a question
+@ schema-compile | Structured output | 1 | servellm/structured.py::Grammar._compile
+? Which JSON schemas does your engine refuse, and why does it refuse instead of trying?
+** Choices that start with the same character, because it decides the branch on that first character. = anyof|any of|either|choice|choices|branch|branches|options|union|two / first|same|start|starts|character|decide
+ > Two alternatives are both objects. What's the problem?
+* Schemas that refer to themselves (recursion). = recursive|recursion|itself|refers to itself|refer to themselves|themselves|loop|endless
+ > What about a schema that contains itself?
+** A clear error is better than a guarantee that isn't true. = error|refuse|reject|400|clear|says no / guarantee|wrong|lie|broken|silently|promise|better|honest|than|invalid
+ > Why not just do your best?
+! It supports the usual types, enums, required fields and local references. It refuses alternatives that begin with the same character, like two different objects, because it picks the branch by looking at one character. And it refuses schemas that refer to themselves. The user gets a clear 400 error. The whole point is a guarantee, so quietly doing half of it would be worse.
+
+@ digit-cap | Structured output | 1 | servellm/structured.py::Grammar._N
+? In your JSON mode, a number can't have more than 15 digits in a row. Why is there a limit?
+show: servellm/structured.py | MAX_DIGITS, MAX_EXP = 15, 3 | 2
+** Every further digit is still valid JSON, so the mask alone would never stop it. = valid|allowed|legal|always|still / digit|digits|number|json|another|more|longer
+ > Is a number with 500 digits valid JSON?
+** A small model can get stuck writing digits until its tokens run out. = stuck|forever|endless|ramble|keeps|loop|never stops|goes on / digit|digits|number|token|tokens|limit|model|until
+ > What does a weak model do if nothing stops it?
+! JSON has no limit on digits, so after any digit another digit is always allowed. A small model can fall into a loop and write digits until it hits the token limit, and then the JSON is cut off and invalid. Fifteen digits is enough for any real number, so I cap it there and the model has to move on.
+
+@ tied-weights | The model | 1 | servellm/model.py::GPT2.logits
+? GPT-2's output layer has no weights of its own. Where do the scores over the vocabulary come from?
+** It reuses the token embedding table: the same matrix is used at the start and at the end. = embedding|embeddings|wte|same matrix|same table|same weights|tied|reuse|reused|reuses|shared
+ > Which matrix does it use instead?
+** The last hidden vector is compared with every token's embedding by a dot product. = dot product|multiply|multiplied|compare|compared|matches|similar / hidden|vector|every token|all tokens|vocabulary|embedding|output
+ > What does it do with that matrix?
+* It saves about 38 million weights, 150 MB in float32. = save|saves|smaller|less|38|million|150|memory|parameters
+ > What's the benefit?
+! It's called weight tying. The table that turns a token into 768 numbers at the start is used again at the end: I multiply the final hidden vector with the embedding of every token, and the best match gets the highest score. It saves a whole 50,257 by 768 matrix, about 150 megabytes in float32.
+
+@ load-checks | The model | 1 | servellm/llama.py::load_llama
+? When you load a checkpoint, your code stops with an error if a weight is missing or has a name it doesn't know. Why so strict?
+** A missing weight would keep its random start value, and nothing would crash. = random|start value|initial|uninitialized|untrained|default / crash|error|nothing|notice|silent|silently|run|runs|still|weight|weights
+ > What's inside a layer that never got its weights?
+** You'd get bad text and look for the bug in the wrong place. = garbage|bad|wrong|worse|nonsense|strange / text|output|bug|place|debug|search|hours|find|model|results
+ > How would you notice?
+! If a name doesn't match, that layer just keeps its random starting values. The model still runs, it only writes worse text, and you'd hunt for the bug in the attention code for hours. So I check both ways: every weight in the file must exist in my model, and every weight in my model must be filled, with the right shape.
+
+@ graph-stale | GPU speed | 1 | servellm/cuda_graph.py::get_decoder
+? You keep recorded CUDA graphs and reuse them. When is a recorded graph no longer valid?
+** When a weight moves to another place in memory, for example after quantizing the model. = weight|weights|quantize|quantized|quantization|parameters|replace|replaced / move|moves|moved|address|addresses|memory|place|changed|new|different
+ > The graph remembers memory addresses. What could change those?
+** The graph would keep reading the old address and silently give wrong results. = old|stale|outdated|freed|previous / address|memory|weights|wrong|garbage|silent|silently|results
+ > What would happen if you replayed it anyway?
+* So it keeps a fingerprint of where all weights live and records again when that changes. = fingerprint|check|checks|compare|compares|pointer|pointers|record again|recorded again|start over
+ > How do you notice?
+! A graph has the memory address of every weight baked in. If I quantize the model afterwards, the weights are new tensors somewhere else, and the old graph would happily read the old addresses. So I store a fingerprint, the address of every weight, with each recording. If it doesn't match any more, the graphs are thrown away and recorded again.
+
+@ early-refusal | The server | 1 | servellm/engine/engine.py::Engine.add_request
+? Some requests are refused before they even enter the queue. Which ones, and why right at the start?
+** Prompts that are longer than the model's limit, or that could never fit in the cache. = long|longer|too long|limit|max|maximum|empty|big|too big / prompt|model|cache|fit|context|length|memory
+ > What kind of request can never work?
+** Otherwise it would wait forever at the front of the queue and block everybody behind it. = forever|never|block|blocks|stuck|hang|hangs|wait|waits / queue|everybody|others|behind|front|everyone|rest|scheduler
+ > What would the scheduler do with a request that never fits?
+* The user gets a clear error at once. = error|400|immediately|at once|clear|right away|message|tell
+ > And what does the user see?
+! Empty prompts, prompts at or over the model's length limit, and prompts that need more blocks than the whole cache has. The scheduler takes the first waiting request as soon as there's memory for it. If there's never enough, it stays at the front and nobody behind it gets in. So I check it when it arrives and send back a clear error.
+
+@ latency-throughput | Numbers | 2 | load_test.py::main
+? Your server does 2,674 tokens per second with 16 users and 2,873 with 64. Which one is better?
+** With 64 users each one waits longer: 13 ms between tokens instead of 3. = 13|thirteen|longer|slower|wait|waits|latency / 3|three|token|tokens|user|users|each|person|latency
+ > What does a single user notice at 64?
+** Total throughput hardly grows any more, so the GPU is already full. = throughput|total|hardly|barely|only a little|same|seven percent|7 / full|saturated|limit|busy|grow|grows|more|gpu|maxed
+ > What did you gain by going from 16 to 64 users?
+* It's a trade-off: you choose by what the users need. = trade|tradeoff|depends|depending|balance|choose|either
+ > So which would you run in production?
+! It depends on what you want. From 16 to 64 users, the total goes up only 7 percent, so the GPU was already full. But each user now waits 13 milliseconds between tokens instead of 3. For chat I'd stay near 16 and add a second GPU. For an overnight job nobody watches, take the 64. Throughput and latency always pull against each other once the GPU is full.

@@ -1,0 +1,72 @@
+folder: night-shift
+name: Night shift
+
+@ start-numbers | Queues | 3 | night-shift/jobs.py::Queue.part_done
+? A worker of your job queue freezes for ten minutes. The queue gives the job to a new worker. Then the old one wakes up and wants to write its result. What happens?
+** Every start of a job gets a new number, and the old worker still has the old one. = number|token|version|counter|start number / new|higher|old|bigger|every start|each start
+ > How can the queue tell the two workers apart?
+** The database checks that number in the same transaction as the write, so the old worker is refused. = check|checks|compare|where|condition|same transaction|refuse|refused|rejected|reject
+ > Who checks the number, and when?
+* Asking first and writing afterwards isn't safe: it can freeze between the two. = between|after the check|in the meantime|race|then freeze|atomic|not safe|torn
+ > Why not simply ask "am I still the one?" before writing?
+x A timeout makes sure that the old worker is dead. = timeout means dead|timeout makes sure|timeout proves|after the timeout it is dead
+ > A timeout only says that you heard nothing. It may still be alive.
+! Each time a job is started, its start number goes up by one. That's a fencing token. The old worker still holds the old number, and every write says "only if the number is still mine", in the same transaction as the write. So the old one is refused, whenever it wakes up. Checking first and writing later would leave a gap in between where it can freeze again.
++ And a file on the disk, which isn't in the database?
+* It writes under another name, checks the number, and only then renames. = other name|temporary|tmp|rename|another name|half
+
+@ crash-only | Reliability | 3 | night-shift/night.py::Shift.stop_all
+? You come back to the laptop at 3 in the morning and the night shift has to stop at once. How do you stop a job in the middle of a video?
+** I just kill the process; there is no careful way to stop. = kill|killed|end the process|terminate|pull the plug|hard stop
+ > Do you ask the job to finish nicely?
+** Finished parts are written down, so the next start goes on from there. = parts|checkpoint|checkpoints|finished|piece|pieces / written down|saved|stored|database|remember|goes on|continue|resume|skip
+ > Doesn't it lose all its work?
+* So stopping and crashing are the same path, and it's tested every night. = same|same path|crash|crashes|power cut / tested|every night|every day|all the time|often|used
+ > What does that do for a real crash?
+x It saves everything in a shutdown handler. = shutdown handler|cleanup handler|on exit it saves|saves before it stops
+ > A power cut never calls your handler.
+! I kill the process. Every job is made of small parts, like one minute of video, and a finished part is written down in the database, with files put in place by a rename. So killing it costs at most the part it was working on. And because stopping works exactly like a crash, the way back from a crash gets tested every time I touch the mouse at night.
++ How big should a part be?
+* Small enough that losing one doesn't hurt, big enough that starting one costs little. = small|minute|lose|losing|overhead|cost of starting|startup|balance
+
+@ write-order | Reliability | 2 | night-shift/work.py::Work.part
+? A part of a job writes a file, and then notes in the database that it's done. What if the power goes out exactly between those two?
+** The part is done again at the next start, because it isn't noted yet. = again|redo|repeat|once more|second time / not noted|isn't noted|nobody knows|next start|not written down|missing|database doesn't know
+ > The file is there, the note isn't. What does the next start do?
+** That's fine, because doing it twice gives the same result: the file is simply replaced. = same result|idempotent|replaced|replace|overwrite|no harm|twice is fine|harmless
+ > Is doing it twice a problem?
+* The other order would be worse: noted as done, but no file. = other order|other way round|reverse|first the note|noted first|note but no file|missing file
+ > Why not write the note first?
+! Then the file exists but nobody knows, so the part runs again and replaces the file with the same one. That's at-least-once, and it's safe because parts are idempotent. The other order would be much worse: the database would say done and the file wouldn't be there.
+
+@ small-ones-first | Scheduling | 2 | night-shift/jobs.py::next_job
+? The next job in your queue needs 6 GB on the graphics card, but only 3 GB are free. Behind it waits a small job. What does your queue do?
+** The small job may go first, if it fits in what's free now. = small|smaller|other|next / fits|fit|first|slip|past|jump|ahead|free
+ > Does everything wait for the big one?
+** But not for ever: after a while nobody may pass the big one any more, or it would starve. = starve|starvation|forever|for ever|never gets|limit|after a while|too long|reserve
+ > What if small jobs keep coming?
+* That's called backfilling; supercomputers do it too. = backfill|backfilling|supercomputer|cluster|slurm
+ > Does this trick have a name?
+! It looks for the first job that fits. So the small one can slip past, which is called backfilling. But if that went on for ever, the big job would starve. So once the big one has waited too long, nothing may pass it, and the card empties until it fits.
++ How do you know how much a job needs?
+* Each kind of job says its maximum, and for the first minute I count that promise, not what the card shows. = maximum|promise|says|declared|estimate|first minute|reserved
+
+@ exact-frames | Video | 2 | night-shift/kinds.py::copy_video
+? You cut a video into pieces, code each piece on its own, and join them. How do you make sure no frame is lost or doubled at a seam?
+** I count frames, not seconds. = count|counting|frames|frame number|number / frames|not seconds|not time|instead of
+ > Do you cut at a time or at a frame number?
+** I seek half a frame before the one I want, so rounding can't jump to the wrong one. = half a frame|half frame|half|before|early / round|rounding|wrong|skip|miss|next one
+ > A frame's time is 1.01666... seconds. What can rounding do?
+* At the end I compare: the joined video has to have the same number of frames, or it counts as failed. = compare|check|same number|count again|verify|fail|as many
+ > How do you know it worked?
+! I work with frame numbers instead of seconds. To start at frame 3600 I seek to half a frame before it, so a tiny rounding error can't land on its neighbour. Then I take an exact number of frames. After joining I count them, and if the number isn't the same as in the original, the job fails instead of giving me a broken video.
+
+@ you-are-back | Deciding | 1 | night-shift/when.py::Judge
+? The cat walks over your mouse at 4 am. Does the night shift stop? How does it decide that you're really back?
+** One movement isn't enough; it needs several in the last few minutes. = one|single|once|several|three|more than one|again|repeated / movement|move|touch|mouse|enough|minutes
+ > How many times does the mouse have to move?
+** Starting and stopping have different limits, so it doesn't flip on and off. = different|two limits|hysteresis|flip|flapping|back and forth|on and off|on off
+ > Is the rule for starting the same as for stopping?
+* A game or a recording stops it at once. = game|recording|play|playing|record / at once|immediately|right away|always|instantly
+ > And if you start a game?
+! To start, you have to be away for ten minutes. To stop, the mouse has to move in at least three different moments within three minutes. Those are two different limits on purpose, otherwise it would flip on and off. That's hysteresis. But a game or a recording stops it right away.

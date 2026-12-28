@@ -1,0 +1,54 @@
+folder: day-planner
+name: Day planner
+
+@ own-pace | Learning | 3 | day-planner/learn.js::learn
+? You guess 30 minutes for a task and it takes 48. What does your planner learn from that?
+** The factor: it took 1.6 times as long, not "18 minutes more". = factor|times|ratio|percent|1.6|multiply|multiplier
+ > Does it remember 18 minutes, or something else?
+** It works with the logarithm, so twice as long and half as long cancel out. = log|logarithm|logarithms / half|twice|double|cancel|even|symmetric|balance
+ > One task takes twice as long, one half as long. What's the average?
+* Old examples count less and less. = old|older|recent|fade|less|decay|weigh|weight
+ > Is last year as important as last week?
+x It adds the extra minutes to the next guess. = adds the minutes|add 18 minutes|plus 18|adds the extra minutes
+ > Then a 5 minute task would become 23 minutes.
+! It learns a factor, here 1.6, because a wrong guess grows with the size of the task. It averages the logarithms of those factors. That way "twice as long" and "half as long" cancel each other out, which they wouldn't with plain numbers. And an example from long ago counts less than one from last week.
+
+@ one-example | Learning | 3 | day-planner/learn.js::learn
+? You do a new kind of task for the first time and it takes three times as long as you guessed. The next time, does your planner triple your guess?
+** No, one example is mostly luck, so it only moves a little. = no|one example|single|luck|little|a bit|partly|not much
+ > How much do you trust a single example?
+** It starts from your average over everything, and trusts the kind of task more with every example. = average|overall|everything|all tasks|general|usual / more|every|each|trust|examples|gradually|over time
+ > What does it believe before it has seen anything of this kind?
+* And your own average starts from what is known about people in general. = people|general|others|typical|everyone|prior|1.3
+ > And on the very first day, without any data at all?
+! No. One example could just be a bad day. So a new kind of task starts at my own average, and each example pulls it a bit towards what I really saw. After three or four it mostly believes the kind itself. My own average starts at about 1.3, because people usually guess too short. That's called shrinkage, or a hierarchical model.
+
+@ late | Planning | 3 | day-planner/plan.js::score
+? It's 3 pm, you're 40 minutes late, and the planner makes a new plan. Why shouldn't it just calculate the best plan from zero?
+** Because everything could move, and then you don't know your own day any more. = everything|all|whole|completely / move|moves|change|changes|different|new|shuffle|jump|jumps
+ > The new plan is 1% better and looks completely different. Do you want that?
+** So the old plan is part of the score: moving a task or swapping two costs points. = old plan|previous|cost|costs|penalty|points|score|swap|swapping|punish
+ > How do you tell a program to change little?
+* Later is fine, but two tasks that change places count more. = later|order|places|swap|swapping|sequence / more|fine|okay|worse|count
+ > What counts as a change? Is "30 minutes later" as bad as another order?
+! The best plan from zero could be a completely different one, for a tiny gain. I remember my day as an order: first this, then that. So the score takes points off when a task moves, and more when two tasks change places. When I'm 30 minutes late, 98% of the order stays the same. Without that it was 87%.
+
+@ search-orders | Planning | 2 | day-planner/plan.js::plan
+? With ten tasks there are more than three million orders. How does your planner find a good one in a moment?
+** It starts with a sensible order and tries small changes, like swapping two tasks. = small change|small changes|swap|swaps|swapping|move one|start / better|try|tries|keep|improve|sensible
+ > Does it try them all?
+** At the beginning it also accepts a slightly worse one, to get out of a dead end. = worse|slightly worse|accept|accepts / dead end|stuck|local|get out|escape|beginning|early
+ > What if no small change makes it better, but there's a much better plan far away?
+* I checked it against trying every order, on days with six tasks. = checked|compared|every order|all orders|brute force|six|720|298
+ > How do you know the result is good?
+! It's simulated annealing. It starts with a few sensible orders, then about 2,500 times it swaps two tasks or moves one, and keeps what's better. Early on it also takes a slightly worse step now and then, otherwise it gets stuck. To check it, I took days with six tasks and tried all 720 orders. In 298 of 300 days it had found the very best.
+
+@ will-it-fit | Planning | 2 | day-planner/plan.js::chance
+? Under your plan it says "this works out 4 times out of 10". Where does that number come from?
+** It plays the day many times, each time with random durations. = many times|500|again and again|simulate|simulates|simulation|monte carlo|plays / random|different|luck|dice|vary
+ > You can't try the day 500 times. Who can?
+** The durations vary as much as mine really do, learned from finished tasks. = mine|my own|really|learned|history|past|spread|vary as much
+ > How long does a task take in such a pretend day?
+* It counts how often the last task is done before the end of the day. = count|counts|how often|share|fraction / end|finished|done|in time|before
+ > And how do 500 pretend days become one number?
+! It plays the day 500 times. In each round every task gets a random duration around the planned one, and how far it strays comes from my own finished tasks. Then it counts in how many rounds everything was done before the end. 200 of 500 is 4 out of 10. So I can drop something in the morning instead of at night.

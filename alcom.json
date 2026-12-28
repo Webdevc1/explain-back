@@ -1,0 +1,8 @@
+{
+  "app": "Explain-back",
+  "run": "alcom_orders.py",
+  "tools": [
+    { "name": "quiz_me", "about": "Open today's practice questions about his own projects.", "say": ["quiz me(?: now)?", "(?:ask me|give me) (?:a|some|my|today's) questions?(?: about my projects)?", "(?:open|start) (?:the |my )?(?:coach|practice|explain ?back)"] },
+    { "name": "quiz_status", "about": "How many practice questions are left today, and how he is doing.", "say": ["how am i doing(?: with (?:the |my )?(?:questions|coach|practice))?", "(?:what|how many) questions? (?:are|is) left(?: today)?"] }
+  ]
+}

@@ -1,0 +1,287 @@
+# The grader's exam. Each answer has the right marks above it, decided before any grader saw it.
+# @ question | one letter per point: y said it, p partly, n not | one per trap: y fell for it, n did not
+# The first 70: every second one was for tuning the word rules, the others were looked at once (eval/first_result.txt).
+
+@ servellm/what-is-it | nnn | y
+So basically ServeLLM is an auxiliary model that works in parallel with the main model and it makes the answers faster and faster each round.
+
+@ servellm/what-is-it | yyy | n
+It's not a model, it's the software around it. It takes a model somebody else trained, loads the weights and does the forward passes, and it does that for a lot of people at the same time so you get more tokens a second out of one GPU.
+
+@ servellm/what-is-it | ynp | n
+ServeLLM is an engine I made that runs LLMs. It's optimized, it has caching and stuff like that, so it's fast.
+
+@ servellm/request-journey | ypyy | n
+The request comes in over HTTP, the messages get tokenized with the chat template, then it goes in the queue. When it's its turn the whole prompt goes through the model once, and then we sample the first token and stream it back to the user.
+
+@ servellm/request-journey | nnyn | n
+The server gets the request and it runs the model on it and then the answer comes back.
+
+@ servellm/how-correct | yyn | n
+I took the hugging face version of the same model, put the same text into both and checked that the logits are the same. And for things like the KV cache I ran it with and without and the output has to be the same tokens.
+
+@ servellm/how-correct | nnn | n
+I talked to it a lot and the answers looked reasonable, so I think it's correct. If it was wrong the text would be garbage.
+
+@ servellm/why-build | ynn | n
+Honestly for learning. If you only call vLLM you never see what happens inside, so I wanted to build one myself from the ground up.
+
+@ servellm/why-build | nnn | y
+Because mine is faster than vLLM and it's simpler to use.
+
+@ servellm/attention | yyyn | n
+Each token has a query, and that is matched against the keys of all the other tokens with a dot product. You put the results in a softmax so you get percentages, and then with those percentages you mix the values together.
+
+@ servellm/attention | nynn | n
+Attention is how the model decides which words are important. It uses softmax to get probabilities, and there are query key and value matrices.
+
+@ servellm/attention | yyyy | n
+You multiply Q with K transposed, divide by root of D because otherwise the numbers get too big, softmax over that, and multiply with V, so basically a weighted average of V.
+
+@ servellm/causal-mask | yyn | n
+We put minus infinity on everything above the diagonal before the soft max, so it comes out as zero. Because it's trained to guess the next word, if it could see it that would be cheating.
+
+@ servellm/causal-mask | npn | n
+There's a mask. The model shouldn't see the future words because it goes left to right.
+
+@ servellm/rope | yyy | n
+In GPT-2 there's a table of positions and that vector gets added to the word embedding. In rope you rotate Q and K depending on where the token is, and when you take the dot product only the distance between the two is left.
+
+@ servellm/rope | nyn | y
+Rope rotates the queries, keys and values by the position.
+
+@ servellm/gqa | yyy | n
+So a few query heads use the same K and V head together. That means you have to keep fewer keys and values around, the cache gets like three times smaller, and then you can put more people on one GPU.
+
+@ servellm/gqa | nnn | n
+It groups the queries of different users together so they can be answered at once in a batch.
+
+@ servellm/sampling | yyyn | n
+Temperature changes how random it is, low temperature is more safe and with zero it always takes the best one. Top K means only the K best ones are allowed. Top P takes tokens from the top until the probabilities reach P.
+
+@ servellm/sampling | pnnn | n
+They're settings for creativity. Higher values make the model more creative.
+
+@ servellm/kv-why | yyyy | n
+It keeps the K and V of everything that came before, in each layer. Without that you'd run the entire text through the model again for each new word. With it only the newest token goes in. But it eats VRAM the longer the text gets.
+
+@ servellm/kv-why | nnnn | y
+The KV cache stores the output of the model so when the same question comes again it doesn't have to compute it again.
+
+@ servellm/kv-why | yynn | n
+So the cave cash has the keys and values from the previous tokens saved, so we don't have to recompute them all the time.
+
+@ servellm/kv-why | nnnn | n
+It's a cache which makes the generation faster because the GPU can access the data quicker, it's closer to the processor.
+
+@ servellm/prefill-decode | yynn | n
+Prefill is when the prompt goes in, all of it at the same time. Decode is after that, there you get the tokens one after another because each one needs the one before it.
+
+@ servellm/prefill-decode | yyny | n
+First the full prompt is processed in parallel, that's what you wait for until the first word shows up. Then it generates word by word, and that's the speed you see while it's typing.
+
+@ servellm/prefill-decode | nnnn | n
+Prefill fills the cache before the user asks something so it is ready. Decode turns the tokens back into text.
+
+@ servellm/kv-size | yyy | n
+Two times layers times heads times head dimension times number of tokens times bytes. For GPT-2 that's 2 times 12 times 12 times 64 times 4, around 72 kilobytes for a token. With fp16 it's half of that.
+
+@ servellm/kv-size | nnn | n
+You look at how long the prompt is and how big the model is, bigger models need more cache.
+
+@ servellm/context-object | yyn | n
+Because there are two caches, the normal one and the paged one. If the attention was inside the model I'd have to write each model two times and at some point they wouldn't match any more. So the model just gives the q k v to the context and doesn't care.
+
+@ servellm/why-batch | yyn | n
+Because the expensive thing is going through all the weights, and if you do it for 16 prompts at once you only pay for it once. And with just one prompt the GPU is bored most of the time.
+
+@ servellm/why-batch | nnn | y
+Batching makes every request faster because the GPU has many cores and each core takes one request.
+
+@ servellm/continuous-batching | yyy | n
+Normally you start eight together and if one writes a long essay the other seven sit there finished and wait. With continuous batching you look at it again after every token, whoever is done goes out and somebody from the queue takes the place.
+
+@ servellm/continuous-batching | nnn | n
+Continuous batching means that the batches run continuously one after another without a break, so the GPU is always busy.
+
+@ servellm/continuous-batching | yny | n
+Static batching waits for the slowest request. In continuous batching finished ones are replaced right away by new ones.
+
+@ servellm/schedule-step | yyyn | n
+There's a budget of tokens for each step. First everybody who's already generating gets their token, and then if there's budget left and memory left the waiting ones can come in.
+
+@ servellm/schedule-step | nnnn | n
+The scheduler decides which GPU core works on which request so that the load is balanced.
+
+@ servellm/chunked-prefill | yyy | n
+The big prompt gets split up, it only gets what's left over in the budget after the other ten took theirs. So it takes a few steps more, but if you'd do it in one go everybody would be frozen until it's through.
+
+@ servellm/preemption | yyn | n
+The one that came last gets kicked out, its blocks go back to the pool and it has to wait in line again. Later its keys and values get computed again.
+
+@ servellm/preemption | nnn | y
+Then the request fails with an out of memory error and the user has to send it again.
+
+@ servellm/paged-why | yyyy | n
+Because you can't know how long somebody's answer gets, so for safety you'd take the full 1024 every time and then most people use only a hundred. So instead you give out little pieces of 16 when they need them, wherever there's space. Like the operating system does it with RAM.
+
+@ servellm/paged-why | nnnn | n
+Paging makes the memory access faster, since the blocks are smaller they fit into the GPU cache.
+
+@ servellm/prefix-cache | yyyn | n
+You hash every block of 16 tokens, plus the hash of the one before. If somebody comes with the same start, the hash is already in the table and he just gets the same block. There's a counter on it so you know when nobody needs it any more.
+
+@ servellm/prefix-cache | nnnn | y
+If the exact same prompt comes again we return the stored answer directly without running the model.
+
+@ servellm/hash-chain | yyy | n
+Because the K and V are not only from these 16 tokens, they also have everything before inside them through the attention. So the same sentence in another document has other values. When the parent hash is in it, a match means everything before was the same too.
+
+@ servellm/hash-chain | nnn | n
+To make the hash more random so there are fewer collisions between blocks.
+
+@ servellm/leave-one-line | yy | n
+If all of the prompt is already in the cache then there's nothing to put through the model, and then you don't have any logits to pick the next token from.
+
+@ servellm/leave-one-line | nn | n
+Because Python starts counting from zero, so you need minus one or you'd go out of the list.
+
+@ servellm/launch-overhead | yyyn | n
+For each token there are hundreds of small operations and Python starts each of them. The GPU does them super fast and then does nothing until the next one is there. So it wasn't the maths, it was the starting of kernels.
+
+@ servellm/launch-overhead | nnnn | y
+The model was too big for my laptop GPU so it ran out of memory and had to swap.
+
+@ servellm/cuda-graphs | yyyn | n
+It's a recording. You run the step once and it saves all the kernels, and then you just press play with one call. But everything has to be at the same place in memory with the same size, so my cache couldn't grow any more, I had to make it full size from the start.
+
+@ servellm/cuda-graphs | nnnn | n
+A CUDA graph shows you which operations take the most time on the GPU, like a profiler.
+
+@ servellm/triton-why | yyyn | n
+In PyTorch every little step reads from the GPU memory and writes back again. Mine loads it one time, does the square and mean and all that together, and writes it one time. Also that's only one kernel to start.
+
+@ servellm/online-softmax | yyyn | n
+You go through it block by block and remember the biggest score until now, the sum and the weighted values. And if there comes a bigger one you have to scale down the old stuff to match.
+
+@ servellm/online-softmax | nnnn | n
+You calculate the softmax for every block separately and then take the average of the blocks.
+
+@ servellm/quant-int8 | yyyy | n
+Each row gets one scaling factor, that's the biggest number in the row divided by 127. Then all weights are saved as int 8. When we need them they're multiplied with the scale again so they're floats. The model got half as big and the perplexity stayed the same.
+
+@ servellm/quant-int8 | pnnn | y
+We make the numbers smaller, 8 bit instead of 32, so the model runs faster.
+
+@ servellm/quant-slow | yy | n
+Since before each matrix multiplication all the weights have to be made into floats again, and that costs time too. You'd need your own kernel that does both together.
+
+@ servellm/quant-slow | nn | n
+Because the quality is worse so it needs more tokens to say the same thing.
+
+@ servellm/spec-how | yyyy | n
+There's a little model that quickly says what it thinks the next four words are, and then the real model looks at all four at once. As long as it agrees we keep them, and from the first wrong one we take what the real one says. So in the end you get the same text as without it.
+
+@ servellm/spec-how | nnnn | y
+A small model writes the easy words and the big model only writes the hard words, that saves time.
+
+@ servellm/spec-loses | yyy | n
+The little model had 30 layers and the big one 32, so asking the little one was nearly as expensive. With CUDA graphs the starting of kernels was gone and only the size of the weights counted, and with the 1.7B one the small one is twelve times cheaper, so there it finally won, 1.39 times.
+
+@ servellm/json-guarantee | yyyn | n
+At every step I look which tokens would still be valid JSON, and all the others get minus infinity so they can't be picked. What's valid comes from a state machine that I build out of the schema. So it can't happen that it's invalid.
+
+@ servellm/json-guarantee | nnnn | y
+I tell the model in the prompt to only answer in JSON and then I check it afterwards, and if it's wrong I ask again.
+
+@ keeper/reconcile | yyn | n
+If the keeper was started after the game, or it crashed, it never got the event and it would stay wrong. But when it checks every two seconds what it should be and what it is, it always gets back to right by itself.
+
+@ keeper/undo-first | yyn | n
+When it dies right between those two, you wouldn't know what the old priority was. The other way around you'd just set back something that was never changed, that doesn't matter.
+
+@ keeper/undo-first | nnn | n
+Because writing the file is slow and it should be done before the game starts.
+
+@ project-memory/power-out | yyn | n
+You have either everything from before or everything from the new version. Because at the end only one little file gets replaced, the one that says which files are valid, and that happens in one step.
+
+@ project-memory/bm25 | yynn | n
+If a word is rare then it says more, so it gets more points. And if the word comes more often in a text that's better, but it doesn't grow forever.
+
+@ project-memory/hidden-half | yyn | n
+Because if I improve it until those questions work, of course they work. That doesn't say anything about questions I haven't seen yet.
+
+# ---- fresh ---- written after all rules were final. This part decides which grader marks you.
+
+@ servellm/half-precision | yyy | n
+Everything takes half the space, the weights and the cache. In the beginning that brought nothing, 96 tokens against 99, since we were waiting on the kernel launches anyway. Only after the CUDA graphs were in did it get faster, because then reading from memory was the slow thing.
+
+@ servellm/half-precision | ynn | n
+Float 16 uses 16 bits for each number so the model is half the size, and it's a bit less accurate.
+
+@ servellm/near-tie | yyn | n
+Two words had practically the same score at that position. With the graph the sum is done in another order and since half precision rounds a lot, the other one came out on top.
+
+@ servellm/near-tie | nnn | n
+CUDA graphs are a bit random, so sometimes you get another answer, that's normal for AI.
+
+@ servellm/block-size | yynn | n
+If you make them huge then you're back to wasting space, because the last one of each request is only used a little bit. If they're tiny you get super long tables and a lot of management.
+
+@ servellm/release-line | yyn | n
+Whatever you give back first is also the first to be used again for something new. And the beginning is the system prompt, which other people need too, but the end of my chat nobody needs. So the end goes first.
+
+@ servellm/release-line | nnn | n
+It's faster to remove things from the end of a Python list than from the start.
+
+@ servellm/spec-exact | yyn | n
+You take the guess with the chance p divided by q. And if you throw it away you draw a new one from the difference between the two distributions, only where the big model wants more than the small one.
+
+@ servellm/bandwidth-ceiling | yyn | n
+For one word the card has to load the complete 3.4 gigs of weights. It manages 256 gigs in a second, so you can do that about 75 times and that's it.
+
+@ servellm/engine-thread | yynn | n
+Only one thread works with the engine and it just keeps stepping. The others put their request in and then listen on their own queue until something comes out.
+
+@ servellm/client-leaves | nyn | n
+The request gets aborted and the memory it was using is given back so somebody else can have it.
+
+@ servellm/client-leaves | nnn | n
+Nothing, the server finishes the answer and saves it for when the user comes back.
+
+@ servellm/detokenizer | yy | n
+An emoji can be made out of three tokens. If I send the first one alone you'd see this ugly question mark thing, so I keep it until the rest is there.
+
+@ servellm/json-fast | yyyn | n
+All tokens are in a tree letter by letter, so the ones that begin the same are only looked at once, and if a letter doesn't fit everything below it is out. And if we were in the same situation before we just take the old result.
+
+@ servellm/json-fast | nnnn | n
+The GPU does it in parallel, 50,000 is not a lot for a GPU.
+
+@ servellm/how-measured | yyyn | n
+The baseline is my own engine but it only does one request, then the next, then the next. I gave it 32 requests that all had other lengths, with eight running at the same time, on my 4060 with GPT-2 in half precision.
+
+@ servellm/latency-throughput | yyy | n
+With 64 people everybody waits 13 milliseconds for the next word and not 3. And altogether you only get a tiny bit more out of it since the card is already at its limit. So for a chat I'd take 16, for something that runs over night 64.
+
+@ servellm/latency-throughput | nnn | n
+64 is better because the number is higher, so the server is faster for everybody.
+
+@ servellm/engine-graphs | yynn | n
+I go up to the next power of two, so with five I use the one for eight. The three extra rows do run but they write their stuff into a block that belongs to nobody.
+
+@ servellm/perplexity | ynn | n
+It tells you how well the model can guess the next word in a normal text. The smaller the better.
+
+@ keeper/backoff | yyn | n
+If he's really broken he'd crash again right away and you'd have an endless circle that only heats up the laptop. And sometimes it's only something short, then after ten or thirty seconds it works again.
+
+@ keeper/keeper-dies | yyn | n
+He looks in the state file which has the time in it. If nobody wrote in there for 15 seconds he thinks the keeper is dead and goes back to how he normally is.
+
+@ project-memory/rank-fusion | yyn | n
+One goes from zero to thirty and the other one is always below one, you can't just add those. But being number one is the same thing in both lists, so I use the position.
+
+@ project-memory/secrets-early | yyn | n
+Because Claude also gets these results and that goes over the internet. And if it isn't in the file at all then nobody can forget to filter it somewhere.
